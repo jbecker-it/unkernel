@@ -10,6 +10,8 @@
 // vaExportSurfaceHandle) and the zero-copy steps (zeroSteps below);
 // vos=VO,... and mpvframes=N for its mpv runs; firefox=1 (the apps disk)
 // plays a clip in firefox-esr there too, gst=1 GStreamer's glimagesink;
+// chromium=1 (the chromium disk) Debian's chromium instead of the mpv runs,
+// crflags=FLAGS more of its flags;
 // mem=MIB the guest's memory, cpus=N the SMP kernel in worker mode; mpvenv=VARS, mpvgrep=REGEX, gstenv=VARS, gstgrep=REGEX (debugging); fpspaths=VO:HWDEC,... limits mpvfps.
 // The H.264 clips come from the harness's /h264.json: on the host, or made in
 // the guest (Debian's ffmpeg has libx264) and posted back to be kept.
@@ -98,8 +100,10 @@ async function main() {
 		await put(`/samples/${n}.webm`, `/tmp/va/${n}.webm`, 644);
 		await put(`/samples/${n}.ivf`, `/tmp/va/${n}.ivf`, 644);
 	}
-	// H.264 clips: from the host, or made here once and kept there
-	const h264 = skip.has("h264") ? [] : await (await fetch("/h264.json")).json();
+	// H.264 clips: from the host, or made here once and kept there; with their steps skipped, those a
+	// browser plays (ffclips) only
+	const played = (q.get("ffclips") || "").split(",");
+	const h264 = (await (await fetch("/h264.json")).json()).filter((c) => !skip.has("h264") || played.includes(c.file));
 	const b64 = (s) => Uint8Array.from(atob(s.trim()), (c) => c.charCodeAt(0));
 	for (const c of h264) {
 		if (c.have) {
@@ -122,7 +126,7 @@ async function main() {
 		await fetch(`/save/${c.file}`, { method: "POST", body: bytes });
 	}
 	// AV1 clips: from the host, or made here once and kept there (as the H.264 ones)
-	const av1 = skip.has("av1") ? [] : await (await fetch("/av1.json")).json();
+	const av1 = (await (await fetch("/av1.json")).json()).filter((c) => !skip.has("av1") || played.includes(c.file));
 	for (const c of av1) {
 		if (c.have) {
 			await put(`/samples/${c.file}`, `/tmp/va/${c.file}`, 644);
@@ -405,6 +409,10 @@ async function zeroSteps(vm, run, result) {
 	try {
 		if (q.has("gst")) await gstStep(vm, run, env, st);
 		if (q.has("firefox")) await firefoxStep(vm, run, env, st, hl);
+		if (q.has("chromium")) {
+			await chromiumStep(vm, run, env, st, hl);
+			return;
+		}
 		for (const vo of (q.get("vos") || "gpu,gpu-next,dmabuf-wayland").split(",").filter((v) => v && v !== "none")) {
 			const extra = vo === "gpu" ? "--gpu-context=wayland --opengl-es=yes" : vo === "gpu-next" ? "--gpu-context=wayland --gpu-api=opengl --opengl-es=yes" : "";
 			await mpv(`wl-${vo}-vaapi-bbb720${vo === "dmabuf-wayland" ? "-verify" : ""}`, vo, "vaapi", "bbb720.webm", extra, { verify: vo === "dmabuf-wayland" });
@@ -515,6 +523,46 @@ async function firefoxStep(vm, run, env, st, hl) {
 		const s = await run(name, `pkill -x firefox-esr; sleep 2; pkill -9 -f '^/usr/lib/firefox-esr/'; ls -la /tmp/ff.log* 2>&1 | head; cat /tmp/ff.log* 2>/dev/null | grep -iE '${q.get("ffgrep") || "va-?api|vaexport|dmabuf|hw.?decod|hardware|zero.?copy|surface|FFmpeg.*(init|Init|fail|rror|support|Creat)|PDM|decoder"}' | sed -E 's/^\\[[^]]*\\] *//; s/[0-9a-fx]{8,}//g' | sort | uniq -c | sort -rn | head -60; echo '--- stdout'; grep -v 'channel error' /tmp/ff.out | tail -20`);
 		s.ff = { title: hlTitle(), pictures: v.pictures - v0.pictures, exports: v.exports - v0.exports, readbacks: v.readbacks - v0.readbacks, uploads: v.uploads - v0.uploads, gpuCommits: st.gpu - b0.gpu, shmCommits: st.shm - b0.shm, seconds: Math.round(ms / 1000) };
 		log(`${name}: ${JSON.stringify(s.ff)}`);
+	}
+}
+
+/**
+ * Debian's chromium in the Wayland window (chromium=1, the chromium disk):
+ * the page firefoxStep plays, a fresh profile, autoplay allowed, and the
+ * flags that let Chromium's VaapiVideoDecoder run on Linux with GL
+ * (AcceleratedVideoDecodeLinuxGL; VaapiIgnoreDriverChecks, as kwva is not a
+ * driver it knows; the GPU blocklist ignored), the GPU process unsandboxed
+ * (its seccomp policy refuses the driver's vsock socket, as Firefox's RDD
+ * sandbox does), and VLOGs of the VA code. Runs until the host has decoded
+ * 90 pictures for it or `crsecs` (default 600) s; the host's counters and
+ * wland's commits say what happened, the log why.
+ */
+async function chromiumStep(vm, run, env, st, hl) {
+	const hlTitle = () => (hl?.windows?.() ?? []).map((w) => w.title).filter(Boolean).join(" | ");
+	const flags = ["--no-first-run", "--no-default-browser-check", "--password-store=basic", "--user-data-dir=/tmp/crp", "--ozone-platform=wayland",
+		"--autoplay-policy=no-user-gesture-required", "--ignore-gpu-blocklist", "--disable-gpu-sandbox", "--remote-debugging-port=9222",
+		"--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoDecoder,VaapiIgnoreDriverChecks",
+		"--enable-logging=stderr", "--v=0", "--vmodule=*/media/gpu/*=2,*/media/mojo/*=2,*gpu_mojo_media_client*=2,*video_decoder_pipeline*=3",
+		...(q.get("crflags") || "").split(" ").filter(Boolean)].join(" ");
+	for (const clip of (q.get("ffclips") || "bbb720-h264.mp4,bbb720.webm").split(",").filter(Boolean)) {
+		const name = `chromium-${clip.replace(/\.\w+$/, "")}`;
+		await vm.exec("sh", ["-c", `pkill -x chromium; sleep 1; rm -rf /tmp/crp /tmp/cr.log; printf '<!doctype html><title>kwva</title><body style="margin:0;background:#000">${clip === "none" ? "<script>var n=0;setInterval(function(){document.title=\"kwva tick \"+(++n)},1000)</script>" : `<video id=v src="${clip}" autoplay muted loop style="width:100%%"></video><script>setInterval(function(){var v=document.getElementById("v"),q=v.getVideoPlaybackQuality?v.getVideoPlaybackQuality():{};document.title="kwva t="+v.currentTime.toFixed(1)+" rs="+v.readyState+" frames="+(q.totalVideoFrames||0)+" dropped="+(q.droppedVideoFrames||0)+" err="+(v.error?v.error.code:0)+(v.error?" can="+v.canPlayType(${clip.endsWith(".mp4") ? (clip.includes("av1") ? `"video/mp4; codecs=av01.0.08M.08"` : `"video/mp4; codecs=avc1.64001f"`) : `"video/webm; codecs=vp9"`}):"")},1000)</script>`}' >/tmp/va/play.html`], { user: "root" });
+		const b0 = { ...st }, v0 = vaNow(vm), t0 = performance.now();
+		await vm.exec("sh", ["-c", `${env}; cd /tmp/va; KWVA_DEBUG=1 setsid chromium $([ "$(id -u)" = 0 ] && echo --no-sandbox) ${flags} file:///tmp/va/play.html </dev/null >/tmp/cr.log 2>&1 &`]);
+		let v = v0;
+		for (let i = 0; i < Number(q.get("crsecs") || 600) * 2; i++) {
+			await sleep(500);
+			v = vaNow(vm);
+			if (v.pictures - v0.pictures >= 90 || (clip === "none" && /kwva tick \d\d/.test(hlTitle()))) break;
+			// every 30 s: the window's title (the page's counters) and the host's
+			if (i % 60 === 59) log(`${name}: ${Math.round((performance.now() - t0) / 1000)} s: "${hlTitle()}" ${JSON.stringify(v)}`);
+		}
+		const ms = performance.now() - t0;
+		await sleep(2000);
+		const title = hlTitle();
+		const s = await run(name, `ps -eo pid,etime,time,rss,args | grep -E '[c]hromium' | cut -c1-200 | sed -E 's/ --(enable-features|vmodule|user-data-dir|field-trial-handle|shared-files|metrics-shmem-handle|change-stack-guard-on-fork|crashpad-handler-pid|launch-time-ticks)[^ ]*//g'; for p in $(pgrep -f 'type=(gpu-process|renderer)'); do echo "pid $p $(tr '\\0' ' ' </proc/$p/cmdline | grep -o -- '--type=[a-z-]*') $(tr '\\0' ' ' </proc/$p/cmdline | grep -o -- '--top-chrome-webui')"; for t in /proc/$p/task/*; do echo "  $(cat $t/comm) $(cut -d' ' -f3 $t/stat) $(cat $t/wchan 2>/dev/null)"; done | sort | uniq -c | sort -rn | head -25; done; echo '--- tabs'; curl -s -m 20 http://127.0.0.1:9222/json/list | grep -E '"(title|type|url)"'; ${q.get("crcmd") ? `${q.get("crcmd")}; ` : ""}echo '--- kwva'; grep -a 'kwva' /tmp/cr.log | tail -40; echo '--- log'; pkill -x chromium; sleep 2; pkill -9 -f '^/usr/lib/chromium/'; grep -iE '${q.get("crgrep") || "vaapi|va-?api|kwva|vaInitialize|video_decoder|VideoDecoder|decoder|dmabuf|native.?pixmap|gpu_init|Exiting GPU|blocklist|accelerat"}' /tmp/cr.log | sed -E 's/^\[[^]]*\] *//; s/[0-9a-fx]{8,}//g' | sort | uniq -c | sort -rn | head -60; echo '--- tail'; grep -v ssl_client /tmp/cr.log | tail -15`);
+		s.cr = { title, pictures: v.pictures - v0.pictures, contexts: v.contexts, exports: v.exports - v0.exports, readbacks: v.readbacks - v0.readbacks, uploads: v.uploads - v0.uploads, gpuCommits: st.gpu - b0.gpu, shmCommits: st.shm - b0.shm, seconds: Math.round(ms / 1000) };
+		log(`${name}: ${JSON.stringify(s.cr)}`);
 	}
 }
 

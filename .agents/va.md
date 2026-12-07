@@ -518,6 +518,13 @@ What the consumers take (sources read 2026-11-25: mpv 0.40.0, ffmpeg
   layers, one plane per layer asserted) and pushes buffers without
   vaSyncSurface, so a sink can sample before the host wrote the picture
   (the guest kernel's virtio-gpu submit waits on no implicit fences).
+- **Chromium** (sources read 2026-12-07, Chromium 156:
+  `media/gpu/vaapi/vaapi_video_decoder.cc`, `vaapi_wrapper.cc`,
+  `media/mojo/services/gpu_mojo_media_client_linux.cc`): VA-API decode on
+  Linux only with the features named in Results, a driver other than
+  Intel's and Mesa's only with `VaapiIgnoreDriverChecks`; the decoder
+  allocates its frames itself (a VA surface each, exported once and kept
+  by its tracking token, not imported again) and maps them into its GL.
 - **Mesa** (`src/gallium/winsys/virgl/drm/virgl_drm_winsys.c`,
   `src/gallium/drivers/virgl/virgl_resource.c`, `virgl_screen.c`,
   `src/gallium/frontends/dri/dri2.c`): imports a PRIME fd of another
@@ -528,7 +535,7 @@ What the consumers take (sources read 2026-11-25: mpv 0.40.0, ffmpeg
   YUV lowering to R8 and RG88, sampled through samplerExternalOES.
 
 Decisions: NV12 as exact planes rather than RGB, since every consumer
-that maps surfaces into GL (mpv, Firefox, GStreamer) takes only YUV
+that maps surfaces into GL (mpv, Firefox, GStreamer, Chromium) takes only YUV
 fourccs and converts in its own shaders (the guest's GL on the GPU), and
 the picture stays exact; the browser's conversion of a VideoFrame
 (`texImage2D`) is inexact and RGB-only. RGB only for dmabuf-wayland,
@@ -899,6 +906,17 @@ the camera's buffers, and the driver names the frame instead.
   fresh profile, `MOZ_DISABLE_RDD_SANDBOX=1`, until the host decoded 90
   pictures for it or 600 s); `--cpus N` (the SMP kernel in worker mode,
   the page cross-origin isolated) and `--mem MIB` for Firefox.
+  `--chromium` (with `--gl`; the disk `$KW_BUILD/va/debian-va-chromium.img`
+  unless `--disk`, made by `debian-disk.mjs --chromium`: the VA packages
+  and Debian's chromium with Mesa's EGL and GLES; `mem=2048` unless
+  `--mem`): instead of the mpv runs, Debian's `chromium` (its wrapper, so
+  `/etc/chromium.d/kw-wayland`) on wland/headless plays each clip of
+  `--ffclips` (default `bbb720-h264.mp4,bbb720.webm`; `none` a page whose
+  title ticks) as `<video autoplay muted loop>`, a fresh profile, the flags
+  in Results; judged: at least 30 pictures decoded for it, no readback,
+  its window by GPU resource; until 90 pictures or `--cr-secs` (600).
+  `--cr-flags`, `--cr-grep` and `--cr-cmd` for debugging (the run prints
+  its processes, their threads' states and the log's VA-API lines).
   `--mpv-env`/`--mpv-grep`, `--gst-env`/`--gst-grep` for debugging.
 - Camera to encoder: `test/va-camera.test.ts` (in `pnpm test:va`): the
   store (fresh ids, nothing kept until asked, its own copies, at most 16,
@@ -937,6 +955,22 @@ the camera's buffers, and the driver names the frame instead.
   configurations, frames/s and the guest's CPU a frame.
 
 ## Results
+
+Chromium in the guest (2026-12-07, the container and host browser of
+10-bit below, SwiftShader's WebGL2 for guest GL; `check.mjs --gl
+--chromium --cpus 4`, worker mode, 2 GiB): Debian's chromium 156 decodes
+through the driver, zero-copy, with `--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoDecoder,VaapiIgnoreDriverChecks`
+(the driver's vendor string is neither Intel's nor Mesa's), `--ignore-gpu-blocklist`
+and `--disable-gpu-sandbox` (the GPU process's seccomp filter refuses the
+driver's vsock socket), on the render node the hook names. Its
+VaapiVideoDecoder allocates and exports its own surfaces ("Initializing
+frame pool with up to 25 VideoFrames. No ImageProcessor needed") and
+draws them in its GL. Per clip, 90 pictures or more: VP9 720p 98 pictures
+in 16 s, 23 exports, 0 readbacks, 107 commits by GPU resource; H.264 720p
+90 in 11 s; AV1 (libaom) 720p 102 in 9 s; VP9 1080p 102 in 10 s; every
+one with no readback and its window by GPU resource; the page's
+`<video>` at 4 to 5 s of the clip with 12 to 24 of 120 to 150 frames
+dropped. Without the flags it decodes in software.
 
 10-bit (2026-12-07, a 4-CPU x86-64 container, Chrome for Testing 158
 headless, WebCodecs in software: libvpx and dav1d give I420P10 frames, no

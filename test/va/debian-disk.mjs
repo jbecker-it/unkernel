@@ -10,18 +10,21 @@
 // packages as root, powers off cleanly and renames the image into place.
 // Skipped when the image exists (delete it after a new Debian image).
 // --apps adds the consumers of zero-copy output (check.mjs --gl --disk):
-// firefox-esr and GStreamer's va, gl and base elements.
+// firefox-esr and GStreamer's va, gl and base elements; --chromium adds
+// Debian's chromium and Mesa's EGL and GLES instead (check.mjs --gl
+// --chromium).
 //
-//   node test/va/debian-disk.mjs [--apps] [--out FILE] [--kernel unkernel.wasm] [--distro debian.erofs]
+//   node test/va/debian-disk.mjs [--apps | --chromium] [--out FILE] [--kernel unkernel.wasm] [--distro debian.erofs]
 //
 // Default out: $KW_BUILD/va/debian-va.img (vendor/build); with --apps
-// debian-va-apps.img.
+// debian-va-apps.img, with --chromium debian-va-chromium.img.
 import { existsSync, mkdirSync, renameSync, rmSync, statSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createImageFromKwsparse, createKernel } from "../../js/node.ts";
 
 export const VA_PACKAGES = ["vainfo", "ffmpeg", "mpv"];
+export const VA_CHROMIUM = ["chromium", "libegl-mesa0", "libgles2", "libgbm1", "mesa-utils", "fonts-dejavu-core"];
 export const VA_APPS = ["firefox-esr", "gstreamer1.0-tools", "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good", "gstreamer1.0-plugins-bad", "gstreamer1.0-gl", "libegl-mesa0", "mesa-utils", "fonts-dejavu-core"];
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -33,8 +36,9 @@ const opt = (name, dflt) => {
 	return i >= 0 ? args[i + 1] : dflt;
 };
 const apps = args.includes("--apps");
-const out = resolve(opt("--out", join(build, apps ? "va/debian-va-apps.img" : "va/debian-va.img")));
-const packages = apps ? [...VA_PACKAGES, ...VA_APPS] : VA_PACKAGES;
+const chromium = !apps && args.includes("--chromium");
+const out = resolve(opt("--out", join(build, apps ? "va/debian-va-apps.img" : chromium ? "va/debian-va-chromium.img" : "va/debian-va.img")));
+const packages = apps ? [...VA_PACKAGES, ...VA_APPS] : chromium ? [...VA_PACKAGES, ...VA_CHROMIUM] : VA_PACKAGES;
 const kernel = opt("--kernel");
 const distro = resolve(opt("--distro", join(build, "distro/debian.erofs")));
 
@@ -58,7 +62,7 @@ const vm = await createKernel({
 	distro,
 	disks: [{ kind: "file", path: tmp }],
 	net: { kind: "net", backend: { kind: "direct" } },
-	memoryMiB: 1024,
+	memoryMiB: chromium ? 2048 : 1024,
 });
 vm.onOutput((b) => process.stderr.write(b));
 const script = `set -e
@@ -66,7 +70,7 @@ export DEBIAN_FRONTEND=noninteractive
 inst() { apt-get install -y -q --no-install-recommends ${packages.join(" ")} </dev/null; }
 inst || { apt-get update -q && inst; }
 apt-get clean
-for c in vainfo ffmpeg mpv${apps ? " firefox-esr gst-launch-1.0" : ""}; do command -v $c >/dev/null || { echo "missing: $c"; exit 1; }; done
+for c in vainfo ffmpeg mpv${apps ? " firefox-esr gst-launch-1.0" : chromium ? " chromium" : ""}; do command -v $c >/dev/null || { echo "missing: $c"; exit 1; }; done
 ls /usr/lib/aarch64-linux-gnu/libva.so.2 /usr/lib/aarch64-linux-gnu/libva-drm.so.2
 ! dpkg -s mesa-va-drivers >/dev/null 2>&1
 sync`;

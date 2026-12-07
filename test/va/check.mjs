@@ -69,15 +69,18 @@
 //              time per frame, judged as above
 //
 //   node test/va/check.mjs [--worker] [--no-push] [--kernel FILE] [--samples DIR] [--skip a,b] [--cmd SHELL] [--out DIR] [--browser BIN]
-//        [--gl [--vos gpu,gpu-next,dmabuf-wayland] [--mpv-frames N] [--gl-flags FLAGS] [--firefox] [--gst]] [--disk FILE] [--cpus N] [--mem MIB]
+//        [--gl [--vos gpu,gpu-next,dmabuf-wayland] [--mpv-frames N] [--gl-flags FLAGS] [--firefox] [--gst] [--chromium]] [--disk FILE] [--cpus N] [--mem MIB]
 //
 // --cpus N boots the SMP kernel on N CPUs in worker mode (the page served
 // cross-origin isolated). --mem MIB: the guest's memory (default 1024).
 // --firefox / --gst (with --gl, the apps disk) play clips in firefox-esr and
 // GStreamer's glimagesink in the Wayland window (check-page.js).
+// --chromium (with --gl) plays them in Debian's chromium there instead of
+// the mpv runs (the disk debian-va-chromium.img unless --disk, with mem=2048
+// unless --mem).
 // --disk FILE boots another prepared disk (made on the same Debian image; a
 // name ending in -apps.img is made with debian-disk.mjs --apps when
-// missing: firefox-esr and GStreamer).
+// missing: firefox-esr and GStreamer; -chromium.img with --chromium).
 //
 // --samples DIR: where the clips are, downloaded there once (default
 // $KW_BUILD/va/samples): libvpx's vp90-2-10-show-existing-frame{,2}.webm
@@ -117,7 +120,7 @@ const browser = opt("--browser", process.env.CHROME || join(homedir(), ".cache/m
 const out = resolve(opt("--out", "") || mkdtempSync("/tmp/kwva."));
 mkdirSync(out, { recursive: true });
 const distro = join(build, "distro/debian.erofs");
-const disk = resolve(opt("--disk", "") || join(build, "va/debian-va.img"));
+const disk = resolve(opt("--disk", "") || join(build, has("--chromium") ? "va/debian-va-chromium.img" : "va/debian-va.img"));
 const driver = join(build, "va/kw_drv_video.so"), decoder = join(build, "va/va-decode"), encoder = join(build, "va/va-encode");
 const samples = resolve(opt("--samples", join(build, "va/samples")));
 const push = !has("--no-push");
@@ -199,7 +202,7 @@ for (const f of [driver, decoder, encoder]) if (!existsSync(f)) {
 	console.error(`no ${f} (va/build.sh)`);
 	process.exit(2);
 }
-if (spawnSync(process.execPath, [join(here, "debian-disk.mjs"), "--out", disk, ...(/-apps\.img$/.test(disk) ? ["--apps"] : [])], { stdio: "inherit" }).status !== 0) process.exit(2);
+if (spawnSync(process.execPath, [join(here, "debian-disk.mjs"), "--out", disk, ...(/-apps\.img$/.test(disk) ? ["--apps"] : /-chromium\.img$/.test(disk) ? ["--chromium"] : [])], { stdio: "inherit" }).status !== 0) process.exit(2);
 
 const types = { ".html": "text/html", ".mjs": "text/javascript", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json" };
 let resolveResult;
@@ -290,7 +293,7 @@ if (!push) query.set("push", "0");
 if (opt("--skip")) query.set("skip", opt("--skip"));
 if (opt("--cmd")) query.set("cmd", opt("--cmd"));
 if (opt("--kernel")) query.set("kernel", "/img/unkernel.wasm");
-if (opt("--mem")) query.set("mem", opt("--mem"));
+if (opt("--mem") || has("--chromium")) query.set("mem", opt("--mem") || "2048");
 // --cpus N: the SMP kernel in worker mode, which needs a cross-origin isolated page (the headers below)
 const cpus = opt("--cpus");
 if (cpus) query.set("cpus", cpus);
@@ -305,6 +308,11 @@ if (gl) {
 	if (opt("--mpv-frames")) query.set("mpvframes", opt("--mpv-frames"));
 	if (has("--firefox")) query.set("firefox", "1");
 	if (has("--gst")) query.set("gst", "1");
+	if (has("--chromium")) query.set("chromium", "1");
+	if (opt("--cr-flags")) query.set("crflags", opt("--cr-flags"));
+	if (opt("--cr-secs")) query.set("crsecs", opt("--cr-secs"));
+	if (opt("--cr-grep")) query.set("crgrep", opt("--cr-grep"));
+	if (opt("--cr-cmd")) query.set("crcmd", opt("--cr-cmd"));
 	if (opt("--ffclips")) query.set("ffclips", opt("--ffclips"));
 	if (opt("--ffsecs")) query.set("ffsecs", opt("--ffsecs"));
 	if (opt("--fps-paths")) query.set("fpspaths", opt("--fps-paths"));
@@ -483,6 +491,16 @@ for (const [name, s] of Object.entries(res.steps).filter(([n]) => n.startsWith("
 	const f = s.ff;
 	report(`Firefox VA-API, ${name.slice(8)}`, !!f && f.pictures >= 30 && f.exports > 0 && f.readbacks === 0 && f.gpuCommits > 0,
 		f ? `page title "${f.title ?? ""}"; host: ${f.pictures} pictures decoded for it, ${f.exports} exports, ${f.uploads} uploads, ${f.readbacks} readbacks in ${f.seconds} s; wland: ${f.gpuCommits} commits by GPU resource, ${f.shmCommits} other; log: ${s.stdout.trim().split("\n").slice(0, 6).join(" | ")}` : "did not run");
+}
+for (const [name, s] of Object.entries(res.steps).filter(([n]) => n.startsWith("chromium-"))) {
+	const c = s.cr;
+	// --ffclips none: a page without video (its script ticks in the title): Chromium loads pages at all
+	if (name === "chromium-none") {
+		report("Chromium loads a page", !!c && /kwva tick \d/.test(c.title ?? ""), c ? `page title "${c.title ?? ""}" after ${c.seconds} s` : "did not run");
+		continue;
+	}
+	report(`Chromium VA-API, ${name.slice(9)}`, !!c && c.pictures >= 30 && c.readbacks === 0 && c.gpuCommits > 0,
+		c ? `page title "${c.title ?? ""}"; host: ${c.pictures} pictures decoded for it, ${c.exports} exports, ${c.uploads} uploads, ${c.readbacks} readbacks in ${c.seconds} s; wland: ${c.gpuCommits} commits by GPU resource, ${c.shmCommits} other; log: ${s.stdout.trim().split("\n").slice(0, 8).join(" | ")}` : "did not run");
 }
 // encode (VP9, vp9_vaapi; check-page.js encodeSteps): each output decoded in software in the guest (/tmp/enc/check.sh):
 // every frame, the key frames asked, the bitrate within half to one and a half times the target, PSNR against the
