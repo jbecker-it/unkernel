@@ -42,7 +42,7 @@ import type { CameraFrameStore, CameraStoreStats } from "./camera.ts";
 
 /** The vsock port the host's decoder listens on (the guest's driver connects to CID 2 there). */
 export const VA_PORT = 1024;
-const VERSION = 5;
+const VERSION = 6;
 /** The largest frame the driver may send (a picture's buffers); a larger one ends the stream. */
 const MAX_FRAME = 64 << 20;
 /** Bytes of chunks kept since the last key chunk for a replay; beyond, a lost decoder needs the next key frame. */
@@ -363,19 +363,27 @@ interface CodecKind {
 	/** for log lines */
 	label: string;
 	create(init: AdapterInit): CodecAdapter;
+	/** offered in the hello, but not a profile contexts name (AV1 at 10 bits: contexts are "av1.0") */
+	capability?: true;
 }
 
 /** The codecs the host offers, by VA profile name. */
 const CODECS: CodecKind[] = [
 	{ profile: "vp9.0", probe: "vp09.00.51.08", label: "VP9 profile 0", create: (i) => vp9Adapter(0, i.conservative) },
+	// VP9 profile 2 (10-bit; 12-bit refused): pictures read back as P010
+	{ profile: "vp9.2", probe: "vp09.02.51.10", label: "VP9 profile 2", create: (i) => vp9Adapter(2, i.conservative) },
 	// H.264 (va-h264.ts): access units with an SPS and a PPS made from VA's parameters
 	{ profile: "h264.cb", probe: "avc1.42C033", label: "H.264 Constrained Baseline", create: (i) => h264Adapter("cb", i.log, i.conservative ? "conservative" : "model", i.holdExtra) },
 	{ profile: "h264.main", probe: "avc1.4D4033", label: "H.264 Main", create: (i) => h264Adapter("main", i.log, i.conservative ? "conservative" : "model", i.holdExtra) },
 	{ profile: "h264.high", probe: "avc1.640033", label: "H.264 High", create: (i) => h264Adapter("high", i.log, i.conservative ? "conservative" : "model", i.holdExtra) },
 	// AV1 (va-av1.ts): temporal units with a sequence header and frame headers made from VA's parameters
 	{ profile: "av1.0", probe: "av01.0.08M.08", label: "AV1 Main", create: (i) => av1Adapter(i.width, i.height, i.log, i.conservative) },
+	// AV1 Main at 10 bits: the same VA profile (VAProfileAV1Profile0, contexts named "av1.0"); offered as its own name so the driver takes
+	// 10-bit surfaces for it only where the browser decodes them
+	{ profile: "av1.0.10", probe: "av01.0.08M.10", label: "AV1 Main 10-bit", create: (i) => av1Adapter(i.width, i.height, i.log, i.conservative), capability: true },
 	// HEVC (va-hevc.ts): access units with a VPS, an SPS and a PPS made from VA's parameters, slice headers written again; conservative only
 	{ profile: "hevc.main", probe: "hev1.1.6.L120.90", label: "HEVC Main", create: (i) => hevcAdapter(i.log, i.holdExtra) },
+	{ profile: "hevc.main10", probe: "hev1.2.4.L120.90", label: "HEVC Main 10", create: (i) => hevcAdapter(i.log, i.holdExtra) },
 ];
 
 // ---- pictures to NV12 ----
@@ -386,14 +394,85 @@ export function nv12Layout(w: number, h: number): { pitch: number; offsets: [num
 	return { pitch, offsets: [0, pitch * h], size: pitch * h + pitch * ((h + 1) >> 1) };
 }
 
+/**
+ * The P010 layout of a w x h picture, both sides' (va/PROTOCOL.md "get"):
+ * 16-bit little-endian samples with the value in the top 10 bits, pitch
+ * (bytes) a multiple of 64, the interleaved CbCr plane right after Y.
+ */
+export function p010Layout(w: number, h: number): { pitch: number; offsets: [number, number]; size: number } {
+	const pitch = (2 * w + 63) & ~63;
+	return { pitch, offsets: [0, pitch * h], size: pitch * h + pitch * ((h + 1) >> 1) };
+}
+
+/** A decoded picture's pixels: NV12 in nv12Layout(), or with `p10` P010 in p010Layout(). */
+export interface YuvPicture {
+	data: Uint8Array;
+	width: number;
+	height: number;
+	p10?: true;
+}
+
+/** A P010 picture (p010Layout) as NV12 (nv12Layout): each sample's top 8 bits, rounded. */
+export function p010ToNv12(src: Uint8Array, w: number, h: number): Uint8Array {
+	const s = p010Layout(w, h), d = nv12Layout(w, h), out = new Uint8Array(d.size);
+	const rows = (plane: number, n: number, width: number) => {
+		for (let y = 0; y < n; y++) {
+			let i = s.offsets[plane]! + y * s.pitch, o = d.offsets[plane]! + y * d.pitch;
+			for (let x = 0; x < width; x++, i += 2) out[o++] = Math.min(255, (src[i + 1]! * 256 + src[i]! + 128) >> 8);
+		}
+	};
+	rows(0, h, w);
+	rows(1, (h + 1) >> 1, ((w + 1) >> 1) * 2);
+	return out;
+}
+
+/** A picture's pixels as NV12: as they are, or a P010 one converted (export, video processing and encode take NV12). */
+export function nv12Of(p: { data: Uint8Array; width: number; height: number; p10?: boolean }): Uint8Array {
+	return p.p10 ? p010ToNv12(p.data, p.width, p.height) : p.data;
+}
+
 let warnedFormat = "";
-/** The frame's visible picture as NV12 in nv12Layout(), then closed. */
+/** The frame's visible picture as NV12 in nv12Layout(), then closed (10-bit frames rounded to 8 bits). */
 export async function frameToNv12(frame: VideoFrameLike, log?: (msg: string) => void): Promise<{ data: Uint8Array; width: number; height: number }> {
+	const r = await frameToYuv(frame, log);
+	return { data: nv12Of(r), width: r.width, height: r.height };
+}
+
+/**
+ * The frame's visible picture, then closed: P010 (p010Layout) for a 10-bit
+ * frame (I420P10, I420AP10), else NV12 (nv12Layout).
+ */
+export async function frameToYuv(frame: VideoFrameLike, log?: (msg: string) => void): Promise<YuvPicture> {
 	try {
 		const r = frame.visibleRect ?? { x: 0, y: 0, width: frame.displayWidth, height: frame.displayHeight };
 		const w = r.width, h = r.height, ch = (h + 1) >> 1, cw = (w + 1) >> 1;
 		const { pitch, offsets, size } = nv12Layout(w, h);
 		const fmt = frame.format;
+		if (fmt === "I420P10" || fmt === "I420AP10") {
+			// 16-bit samples, the value in the low 10 bits: Y and U, V (and A) planes tightly packed, then shifted up and interleaved
+			const l = p010Layout(w, h), ys = 2 * w, cs = 2 * cw, u0 = l.size, v0 = u0 + cs * ch;
+			const buf = new Uint8Array(v0 + cs * ch + (fmt === "I420AP10" ? ys * h : 0));
+			const layout = [{ offset: 0, stride: l.pitch }, { offset: u0, stride: cs }, { offset: v0, stride: cs }];
+			if (fmt === "I420AP10") layout.push({ offset: v0 + cs * ch, stride: ys });
+			await frame.copyTo(buf, { layout });
+			for (let y = 0; y < h; y++)
+				for (let x = 0, i = y * l.pitch; x < w; x++, i += 2) {
+					const v = ((buf[i]! | (buf[i + 1]! << 8)) & 0x3ff) << 6;
+					buf[i] = v & 0xff;
+					buf[i + 1] = v >> 8;
+				}
+			for (let y = 0; y < ch; y++) {
+				let o = l.offsets[1] + y * l.pitch, u = u0 + y * cs, v = v0 + y * cs;
+				for (let x = 0; x < cw; x++, u += 2, v += 2) {
+					const a = ((buf[u]! | (buf[u + 1]! << 8)) & 0x3ff) << 6, b = ((buf[v]! | (buf[v + 1]! << 8)) & 0x3ff) << 6;
+					buf[o++] = a & 0xff;
+					buf[o++] = a >> 8;
+					buf[o++] = b & 0xff;
+					buf[o++] = b >> 8;
+				}
+			}
+			return { data: buf.subarray(0, l.size), width: w, height: h, p10: true };
+		}
 		if (fmt === "NV12") {
 			const data = new Uint8Array(size);
 			await frame.copyTo(data, { layout: [{ offset: 0, stride: pitch }, { offset: offsets[1], stride: pitch }] });
@@ -538,6 +617,8 @@ interface Picture {
 	data: Uint8Array | null;
 	width: number;
 	height: number;
+	/** data is P010 (p010Layout), not NV12: a 10-bit frame */
+	p10?: boolean;
 	error: string | null;
 	/** the driver waits for it (a "wait"): the hold timer runs for it */
 	waited: boolean;
@@ -630,7 +711,7 @@ interface Context {
 	retryNext: boolean;
 	timer: ReturnType<typeof setTimeout> | null;
 	/** the last picture decoded: what a failed picture's readback gets instead */
-	lastGood: { data: Uint8Array; width: number; height: number } | null;
+	lastGood: YuvPicture | null;
 	/** its outputs' colour space (the last one's): an encode of a picture copied to NV12 keeps it (va-enc.ts) */
 	colour: EncSource["colorSpace"];
 	/** the configurations isConfigSupported accepted, in the order to try them, and the one in use */
@@ -943,7 +1024,7 @@ export class VaSession {
 	#big = true;
 
 	async #newCtx(m: any): Promise<object> {
-		const kind = CODECS.find((k) => k.profile === m.profile);
+		const kind = CODECS.find((k) => k.profile === m.profile && !k.capability);
 		if (!kind || !(await this.#probe()).profiles.includes(kind.profile)) return { err: `profile ${m.profile} is not offered` };
 		const w = Number(m.width), h = Number(m.height);
 		if (!(w > 0 && h > 0 && w <= 16384 && h <= 16384)) return { err: `a bad size ${m.width}x${m.height}` };
@@ -1090,6 +1171,7 @@ export class VaSession {
 			a.data = p.data;
 			a.width = p.width;
 			a.height = p.height;
+			a.p10 = p.p10;
 			// (a vpp of this picture may have taken the shared frame already)
 			if (p.spent) a.spent = true;
 			if (p.held && !a.held) {
@@ -1187,6 +1269,7 @@ export class VaSession {
 		if (!outputs && p.state === "pending") {
 			// no output of its own and no slot holds it: never shown, black if read
 			p.data = flatNv12(c.width, c.height, 16);
+			p.p10 = false;
 			this.#finish(p, "ready");
 		}
 		// input came: the guest is not blocked, the hold timer starts again
@@ -1750,7 +1833,7 @@ export class VaSession {
 		if (!f) return (h.copy = Promise.resolve(false));
 		h.frame = null;
 		const t = now();
-		h.copy = frameToNv12(f, this.#log).then(
+		h.copy = frameToYuv(f, this.#log).then(
 			(r) => {
 				this.#stats.framesHeld--;
 				this.#stats.copies++;
@@ -1762,6 +1845,7 @@ export class VaSession {
 						x.data = r.data;
 						x.width = r.width;
 						x.height = r.height;
+						x.p10 = r.p10;
 					}
 				return true;
 			},
@@ -1850,7 +1934,7 @@ export class VaSession {
 		// the input's frame was taken: closed, or first copied to NV12 where its exact pixels may still be read
 		if (this.#keepNv12 || this.#opts.verify)
 			void this.#copy(h).then(() => {
-				if (this.#opts.verify && b.pic === q.pic && src.data) b.ref = { data: src.data, width: src.width, height: src.height, conv };
+				if (this.#opts.verify && b.pic === q.pic && src.data) b.ref = { data: nv12Of(src as YuvPicture), width: src.width, height: src.height, conv };
 			});
 		else this.#drop(h, true);
 		return null;
@@ -1873,7 +1957,7 @@ export class VaSession {
 			let nv = q.data, nw = q.width, nh = q.height;
 			if (q.state === "error" || !nv) {
 				const g = this.#ctxs.get(this.#pic(q.from ?? 0)?.ctx ?? -1)?.lastGood;
-				if (g) (nv = g.data), (nw = g.width), (nh = g.height);
+				if (g) (nv = nv12Of(g)), (nw = g.width), (nh = g.height);
 				else (nw ||= 16), (nh ||= 16), (nv = flatNv12(nw, nh, 128));
 			}
 			const l = nv12Layout(nw, nh);
@@ -1898,7 +1982,7 @@ export class VaSession {
 			await this.#copy(p.held);
 			if (this.#pics.get(m.pic) !== p) return this.#reply(m.r, { err: `picture ${m.pic} was freed` });
 		}
-		let data = p.data, w = p.width, h = p.height;
+		let data = p.data, w = p.width, h = p.height, p10 = !!p.p10;
 		let failed: string | undefined;
 		if (p.state !== "error" && !data && p.spent) {
 			// its frame went to the GPU and was closed uncopied: a stand-in this once; such frames are copied from now on
@@ -1911,16 +1995,16 @@ export class VaSession {
 			// the last good picture of its context, or grey
 			failed = p.error ?? "failed";
 			const g = this.#ctxs.get(p.ctx)?.lastGood;
-			if (g) (data = g.data), (w = g.width), (h = g.height);
-			else data = flatNv12(w || 16, h || 16, 128), (w ||= 16), (h ||= 16);
+			if (g) (data = g.data), (w = g.width), (h = g.height), (p10 = !!g.p10);
+			else data = flatNv12(w || 16, h || 16, 128), (w ||= 16), (h ||= 16), (p10 = false);
 		}
 		if (!data) return this.#reply(m.r, { err: `picture ${m.pic} was read back already` });
 		// the driver keeps it; an exported surface's picture stays for an upload (export after a readback)
 		if (!this.#bound.has(p.surface)) p.data = null;
-		const l = nv12Layout(w, h);
+		const l = p10 ? p010Layout(w, h) : nv12Layout(w, h);
 		this.#stats.readbacks++;
 		this.#stats.bytesRead += data.length;
-		this.#reply(m.r, { pic: p.pic, format: "NV12", width: w, height: h, pitches: [l.pitch, l.pitch], offsets: l.offsets, ...(failed ? { failed } : {}) }, data);
+		this.#reply(m.r, { pic: p.pic, format: p10 ? "P010" : "NV12", width: w, height: h, pitches: [l.pitch, l.pitch], offsets: l.offsets, ...(failed ? { failed } : {}) }, data);
 	}
 
 	/**
@@ -2001,14 +2085,14 @@ export class VaSession {
 		const b = this.#bound.get(p.surface);
 		if (!b || b.pic === p.pic || this.#closed) return true;
 		if (this.#surfaces.get(p.surface) !== p.pic) return true;
-		let data = p.data, w = p.width, h = p.height;
+		let data = p.data && nv12Of(p as YuvPicture), w = p.width, h = p.height;
 		if (p.state === "error" || !data) {
 			const g = this.#ctxs.get(p.ctx)?.lastGood;
 			if (p.state !== "error" && !this.#uploadWarned) {
 				this.#uploadWarned = true;
 				this.#log("[host] va: a picture read back before its surface was exported has no pixels left for the export: grey instead");
 			}
-			if (p.state === "error" && g) (data = g.data), (w = g.width), (h = g.height);
+			if (p.state === "error" && g) (data = nv12Of(g)), (w = g.width), (h = g.height);
 			else (w ||= b.width), (h ||= b.height), (data = flatNv12(w, h, 128));
 		}
 		b.pic = p.pic;
@@ -2039,7 +2123,7 @@ export class VaSession {
 			this.#cpuWay(no);
 			const fill = () => {
 				if (this.#pics.get(q.pic) !== q || q.state !== "pending") return;
-				q.data = src.data;
+				q.data = src.data && nv12Of(src as YuvPicture);
 				q.width = src.width;
 				q.height = src.height;
 				this.#finish(q, "ready");
@@ -2070,10 +2154,10 @@ export class VaSession {
 		const done = () => {
 			if (src.state === "ready" && src.held?.frame) return use({ frame: src.held.frame, data: null, width: src.width, height: src.height });
 			// (NV12 copied from the decoder's frame: its colour space, so frames and copies of one stream are alike to the encoder)
-			if (src.state === "ready" && src.data) return use({ frame: null, data: src.data, width: src.width, height: src.height, colorSpace: this.#ctxs.get(src.ctx)?.colour ?? null });
+			if (src.state === "ready" && src.data) return use({ frame: null, data: nv12Of(src as YuvPicture), width: src.width, height: src.height, colorSpace: this.#ctxs.get(src.ctx)?.colour ?? null });
 			const failed = src.state === "error" ? (src.error ?? "failed") : "its pixels were taken (read back, or drawn on the GPU)";
 			const g = this.#ctxs.get(src.ctx)?.lastGood;
-			if (g) return use({ frame: null, data: g.data, width: g.width, height: g.height, failed });
+			if (g) return use({ frame: null, data: nv12Of(g), width: g.width, height: g.height, failed });
 			const w = src.width || 16, h = src.height || 16;
 			use({ frame: null, data: flatNv12(w, h, 128), width: w, height: h, failed });
 		};

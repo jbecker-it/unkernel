@@ -13,8 +13,10 @@
 // that are not the modelled one: va-decoders.test.ts.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { frameToNv12, nv12Layout, prepareVa, startVa, VA_PORT, vp9Frames, type VaGpu, type VaHost, type VideoFrameLike } from "../js/core/va.ts";
+import { frameToNv12, frameToYuv, nv12Layout, p010Layout, p010ToNv12, prepareVa, startVa, VA_PORT, vp9Frames, type VaGpu, type VaHost, type VideoFrameLike } from "../js/core/va.ts";
 import type { Vsock, VsockConnection } from "../js/core/vsock.ts";
+import { VA_BUF, type VaPicture } from "../js/core/va-codec.ts";
+import { vp9Adapter } from "../js/core/va-vp9.ts";
 
 const hex = (s: string) => Uint8Array.from(s.match(/../g)!.map((x) => parseInt(x, 16)));
 
@@ -62,6 +64,19 @@ test("vp9Frames: refuses what is not a VP9 frame", () => {
 	assert.throws(() => vp9Frames(hex("824983")), /cut short/, "a key frame cut short");
 	assert.throws(() => vp9Frames(hex("84")), /cut short/, "an inter frame cut short");
 	assert.throws(() => vp9Frames(hex("ff0000")), /frame_marker/);
+});
+
+test("VP9 profile 2: a key frame's bit depth; the adapter's codec string, 12 bits refused", () => {
+	// frame_marker 2, profile 2, key, shown, sync code, ten_or_twelve_bit
+	assert.deepEqual(vp9Frames(hex("9249834200")).map((f) => [f.profile, f.key, f.bitDepth]), [[2, true, 10]]);
+	assert.deepEqual(vp9Frames(hex("9249834280")).map((f) => [f.profile, f.bitDepth]), [[2, 12]]);
+	assert.equal(vp9Frames(hex("8249834200"))[0]!.bitDepth, 8, "profile 0");
+	const pic = (data: Uint8Array): VaPicture => ({ pic: 1, surface: 1, profile: "vp9.2", width: 64, height: 64, refs: [], bufs: [{ type: VA_BUF.sliceData, size: data.length, num: 1, data }] });
+	const a = vp9Adapter(2);
+	assert.equal((a.config() as { codec: string }).codec, "vp09.02.51.10");
+	assert.equal((vp9Adapter(0).config() as { codec: string }).codec, "vp09.00.51.08");
+	assert.throws(() => a.picture(pic(hex("9249834280"))), /bit depth of 12/);
+	assert.equal(a.picture(pic(hex("9249834200")))[0]!.key, true);
 });
 
 // ---- frameToNv12 ----
@@ -117,6 +132,37 @@ test("frameToNv12: NV12, I420 at an odd size, and through RGBA, in the 64-byte-p
 	assert.deepEqual([c.data[0], c.data[1], c.data[64], c.data[65]], [235, 235, 16, 16]);
 	assert.deepEqual([c.data[128], c.data[129]], [128, 128], "grey chroma of white");
 	assert.match(logs[0]!, /format BGRX: converted through RGBA/);
+});
+
+test("frameToYuv: I420P10 becomes P010 (values in the top 10 bits); frameToNv12 and p010ToNv12 round it to 8 bits", async () => {
+	// 3x2: 16-bit little-endian samples; chroma 2x1
+	const le = (vals: number[]) => new Uint8Array(Uint16Array.from(vals).buffer);
+	const yv = [0, 1, 64, 512, 1020, 1023], uv = [100, 900], vv = [200, 4];
+	const f10 = (): VideoFrameLike & { closed: boolean } => ({
+		...frame("I420P10", 3, 2, []),
+		async copyTo(dst: Uint8Array, o?: { layout?: { offset: number; stride: number }[] }) {
+			const planes = [le(yv), le(uv), le(vv)], dims = [[6, 2], [4, 1], [4, 1]];
+			o!.layout!.forEach((l, i) => {
+				const [pw, ph] = dims[i]!;
+				for (let y = 0; y < ph!; y++) dst.set(planes[i]!.subarray(y * pw!, (y + 1) * pw!), l.offset + y * l.stride);
+			});
+			return o!.layout!;
+		},
+	});
+	const f = f10();
+	const r = await frameToYuv(f);
+	assert.ok(f.closed);
+	const l = p010Layout(3, 2);
+	assert.deepEqual([l.pitch, l.offsets, l.size], [64, [0, 128], 192]);
+	assert.deepEqual([r.width, r.height, r.p10, r.data.length], [3, 2, true, l.size]);
+	const at = (o: number) => r.data[o]! | (r.data[o + 1]! << 8);
+	assert.deepEqual([at(0), at(2), at(4), at(64), at(66), at(68)], yv.map((v) => v << 6));
+	assert.deepEqual([at(128), at(130), at(132), at(134)], [100 << 6, 200 << 6, 900 << 6, 4 << 6], "Cb Cr interleaved");
+	const n = await frameToNv12(f10());
+	const nl = nv12Layout(3, 2);
+	assert.deepEqual([...n.data.subarray(0, 3), ...n.data.subarray(64, 67)], [0, 0, 16, 128, 255, 255]);
+	assert.deepEqual([...n.data.subarray(nl.offsets[1], nl.offsets[1] + 4)], [25, 50, 225, 1]);
+	assert.deepEqual(p010ToNv12(r.data, 3, 2), n.data);
 });
 
 test("frameToNv12: a frame copyTo() refuses (format null) goes through a canvas; the frame's BT.709 matrix is inverted", async () => {
@@ -176,6 +222,8 @@ interface FakeOpts {
 	hold?: boolean;
 	/** H.264 (avc1) is supported too */
 	avc?: boolean;
+	/** VP9 profile 2 too: its outputs are I420P10 (Y the tag times 4, U 400, V 800) */
+	p10?: boolean;
 }
 interface Fake {
 	chunks: { dec: number; type: string; tag: number; ts: number }[];
@@ -221,12 +269,14 @@ function fakeWebCodecs(opts: FakeOpts = {}): Fake & { VideoDecoder: unknown; Enc
 			this.#n = fake.decoders.push(this as unknown as FakeDecoder);
 		}
 		static async isConfigSupported(c: { codec: string }) {
-			return { supported: c.codec.startsWith("vp09.00") || (!!opts.avc && c.codec.startsWith("avc1.")) };
+			return { supported: c.codec.startsWith("vp09.00") || (!!opts.avc && c.codec.startsWith("avc1.")) || (!!opts.p10 && c.codec.startsWith("vp09.02")) };
 		}
 		#avc = false;
+		#p10 = false;
 		configure(c: { codec: string; codedWidth: number; codedHeight: number }) {
 			this.state = "configured";
 			this.#avc = c.codec.startsWith("avc1.");
+			this.#p10 = c.codec.startsWith("vp09.02");
 			this.#w = c.codedWidth;
 			this.#h = c.codedHeight;
 		}
@@ -244,6 +294,20 @@ function fakeWebCodecs(opts: FakeOpts = {}): Fake & { VideoDecoder: unknown; Enc
 			const w = this.#w, h = this.#h, ts = ch.timestamp;
 			const emit = () => {
 				if (this.state === "closed") return;
+				if (this.#p10)
+					return this.#out({
+						format: "I420P10", timestamp: ts, visibleRect: { x: 0, y: 0, width: w, height: h }, displayWidth: w, displayHeight: h,
+						async copyTo(dst: Uint8Array, o: { layout: { offset: number; stride: number }[] }) {
+							const put = (l: { offset: number; stride: number }, pw: number, ph: number, v: number) => {
+								for (let y = 0; y < ph; y++) for (let x = 0; x < pw; x++) (dst[l.offset + y * l.stride + 2 * x] = v & 0xff), (dst[l.offset + y * l.stride + 2 * x + 1] = v >> 8);
+							};
+							put(o.layout[0]!, w, h, tag * 4);
+							put(o.layout[1]!, w / 2, h / 2, 400);
+							put(o.layout[2]!, w / 2, h / 2, 800);
+							return o.layout;
+						},
+						close() {},
+					});
 				this.#out({
 					format: "I420", timestamp: ts, visibleRect: { x: 0, y: 0, width: w, height: h }, displayWidth: w, displayHeight: h,
 					async copyTo(dst: Uint8Array, o: { layout: { offset: number; stride: number }[] }) {
@@ -370,8 +434,8 @@ async function withHost(opts: FakeOpts, fn: (g: ReturnType<typeof guest>, fake: 
 	const h = startVa(prepareVa(true, true, (m) => logs.push(m)), g.vsock, (m) => logs.push(m), gpu)!;
 	try {
 		g.connect();
-		const hello = await g.call({ op: "hello", version: 5 });
-		assert.deepEqual(hello.json.profiles, opts.avc ? ["vp9.0", "h264.cb", "h264.main", "h264.high"] : ["vp9.0"]);
+		const hello = await g.call({ op: "hello", version: 6 });
+		assert.deepEqual(hello.json.profiles, [...["vp9.0"], ...(opts.p10 ? ["vp9.2"] : []), ...(opts.avc ? ["h264.cb", "h264.main", "h264.high"] : [])]);
 		assert.equal(hello.json.export, !!gpu, "export offered with a GPU only");
 		assert.deepEqual((await g.call({ op: "ctx", id: 7, profile, width: 4, height: 2 })).json, { r: 2 });
 		await fn(g, fake, h, logs);
@@ -384,6 +448,32 @@ async function withHost(opts: FakeOpts, fn: (g: ReturnType<typeof guest>, fake: 
 
 const Y = (bin: Uint8Array) => bin[0];
 
+// profile 2 (profile_low_bit 0, profile_high_bit 1): a key frame at 10 bits (ten_or_twelve_bit 0), an inter frame
+const KEY10 = (tag: number) => bits(tag, [2, 2], [1, 2], [0, 1], [0, 1], [1, 1], [0, 1], [0x498342, 24], [0, 1]);
+const INTER10 = (tag: number) => bits(tag, [2, 2], [1, 2], [0, 1], [1, 1], [1, 1], [0, 1], [0, 2], [1, 8]);
+
+test("VaHost: VP9 profile 2 at 10 bits reads back as P010; a stand-in for it is NV12", () =>
+	withHost({ p10: true }, async (g) => {
+		const p1 = g.dec(7, 1, KEY10(11)), p2 = g.dec(7, 2, INTER10(13));
+		for (const p of [p1, p2]) assert.equal((await g.notice(p)).json.ev, "ready");
+		const r1 = await g.get(1, p1);
+		const l = p010Layout(4, 2);
+		assert.deepEqual(r1.json, { pic: p1, format: "P010", width: 4, height: 2, pitches: [64, 64], offsets: [0, 128], r: r1.json.r });
+		assert.equal(r1.bin.length, l.size);
+		const at = (o: number) => r1.bin[o]! | (r1.bin[o + 1]! << 8);
+		assert.deepEqual([at(0), at(6), at(64), at(70)], [11 * 4 << 6, 11 * 4 << 6, 11 * 4 << 6, 11 * 4 << 6], "Y in the top 10 bits");
+		assert.deepEqual([at(128), at(130), at(132), at(134)], [400 << 6, 800 << 6, 400 << 6, 800 << 6], "Cb and Cr interleaved");
+		const r2 = await g.get(2, p2);
+		assert.equal(r2.json.format, "P010");
+		assert.equal(r2.bin[1], 13 * 4 >> 2, "the top byte: the 8-bit value");
+		// a 12-bit key frame fails (the adapter refuses it); its readback is the last good picture, still P010
+		const p3 = g.dec(7, 3, bits(15, [2, 2], [1, 2], [0, 1], [0, 1], [1, 1], [0, 1], [0x498342, 24], [1, 1]));
+		assert.match((await g.notice(p3)).json.err, /bit depth of 12/);
+		const r3 = await g.get(3, p3);
+		assert.deepEqual([r3.json.format, r3.bin[1]], ["P010", 13]);
+		assert.match(r3.json.failed, /bit depth of 12/);
+	}, "vp9.2"));
+
 test("VaHost: lazy probe, hello, a picture ready by notice and read back on get, hidden pictures, a delta frame first", async () => {
 	const glob = globalThis as Record<string, unknown>;
 	const fake = fakeWebCodecs();
@@ -395,9 +485,9 @@ test("VaHost: lazy probe, hello, a picture ready by notice and read back on get,
 		assert.equal(g.port(), VA_PORT);
 		assert.equal(host.status.state, "idle", "nothing asked before the first connection");
 		g.connect();
-		assert.match((await g.call({ op: "hello", version: 4 })).json.err, /protocol version 5/);
-		const hello = await g.call({ op: "hello", version: 5 });
-		assert.deepEqual([hello.json.version, hello.json.profiles, hello.json.maxWidth], [5, ["vp9.0"], 4096]);
+		assert.match((await g.call({ op: "hello", version: 5 })).json.err, /protocol version 6/);
+		const hello = await g.call({ op: "hello", version: 6 });
+		assert.deepEqual([hello.json.version, hello.json.profiles, hello.json.maxWidth], [6, ["vp9.0"], 4096]);
 		assert.equal(host.status.state, "ready");
 		assert.match((await g.call({ op: "ctx", id: 7, profile: "h264.high", width: 4, height: 2 })).json.err, /not offered/);
 		assert.deepEqual((await g.call({ op: "ctx", id: 7, profile: "vp9.0", width: 4, height: 2 })).json, { r: 4 });
@@ -669,7 +759,7 @@ test("VaHost: vpp: a BGRX surface gets its input picture converted (BT.709 limit
 test("VaHost: put: the guest's pixels of an exported surface (hwupload) into its resources before the reply; refused for a surface not exported or not as exported", async () => {
 	const f = fakeGpu({ 50: [2, 2, 4], 11: [4, 2, 1], 12: [2, 1, 2] });
 	await withHost({}, async (g, _fake, host) => {
-		const hello = await g.call({ op: "hello", version: 5 });
+		const hello = await g.call({ op: "hello", version: 6 });
 		assert.equal(hello.json.put, true, "offered with export");
 		await g.call({ op: "export", surface: 5, pic: 0, width: 2, height: 2, format: "BGRX", res: [50] });
 		assert.deepEqual([...f.tex.get(50)!.subarray(0, 4)], [0, 0, 0, 255], "black at the export");

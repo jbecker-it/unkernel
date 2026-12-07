@@ -884,9 +884,9 @@ const r = await vm.exec("vainfo");                      // the kwva driver and t
 The base carries a VA-API driver that Debian's libva loads for the
 virtio-gpu device by itself. It hands each picture to a WebCodecs
 `VideoDecoder` on the page, so the guest's ffmpeg, mpv and Chromium decode
-VP9, H.264, AV1 and HEVC in the browser's decoder (in hardware where it has
+VP9, H.264, AV1 and HEVC (10-bit too) in the browser's decoder (in hardware where it has
 one), and ffmpeg's `vp9_vaapi` encodes on a `VideoEncoder`. Pictures come
-back as NV12, or with `gl` as dmabufs filled on the GPU (mpv's
+back as NV12 (10-bit ones as P010), or with `gl` as dmabufs filled on the GPU (mpv's
 `--hwdec=vaapi --vo=dmabuf-wayland`). `vm.va.status` lists what is offered.
 Node has no WebCodecs, so there `va` is ignored with a log line.
 [va/PROTOCOL.md](va/PROTOCOL.md) has the design.

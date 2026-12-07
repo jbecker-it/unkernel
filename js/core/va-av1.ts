@@ -44,8 +44,9 @@
 //   frames (they would refresh every slot when shown) are refused.
 // - Tile data is copied into tile group OBUs with 4-byte tile sizes
 //   (tile_size_bytes_minus_1 3), whatever sizes the app's stream had.
-// - Large-scale tile, 10 and 12 bits, monochrome and other profiles are
-//   refused.
+// - 10 bits set high_bitdepth in the sequence header and the codec string
+//   (av01.0.LLM.10); nothing else the host writes depends on the bit depth.
+// - Large-scale tile, 12 bits, monochrome and other profiles are refused.
 //
 // The output model: one output per picture, right after its chunk (AV1
 // decoders output in decode order). The filler for a decoder that holds
@@ -308,6 +309,8 @@ export interface Av1Seq {
 	colorRange: boolean;
 	chromaSamplePosition: number;
 	filmGrainPresent: boolean;
+	/** high_bitdepth: 10 bits (Main), else 8 */
+	tenBit?: boolean;
 }
 
 export function writeSequenceHeader(s: Av1Seq): Uint8Array {
@@ -344,8 +347,8 @@ export function writeSequenceHeader(s: Av1Seq): Uint8Array {
 	w.u(1, 1); // enable_superres
 	w.u(1, s.enableCdef ? 1 : 0);
 	w.u(1, 1); // enable_restoration
-	// color_config: 8 bits, not monochrome, no colour description, 4:2:0
-	w.u(1, 0); // high_bitdepth
+	// color_config: 8 or 10 bits, not monochrome, no colour description, 4:2:0
+	w.u(1, s.tenBit ? 1 : 0); // high_bitdepth
 	w.u(1, 0); // mono_chrome
 	w.u(1, 0); // color_description_present_flag
 	w.u(1, s.colorRange ? 1 : 0);
@@ -364,8 +367,8 @@ export function av1Level(w: number, h: number): number {
 }
 
 /** av01.P.LLT.DD */
-export function av1CodecString(level: number): string {
-	return `av01.0.${String(level).padStart(2, "0")}M.08`;
+export function av1CodecString(level: number, tenBit = false): string {
+	return `av01.0.${String(level).padStart(2, "0")}M.${tenBit ? "10" : "08"}`;
 }
 
 const tileLog2 = (blk: number, target: number) => {
@@ -806,7 +809,7 @@ export function av1Adapter(width: number, height: number, log?: (msg: string) =>
 	};
 	void warn;
 	return {
-		config: () => (seq ? { codec: av1CodecString(seq.level) } : null),
+		config: () => (seq ? { codec: av1CodecString(seq.level, seq.tenBit) } : null),
 		mode: () => mode,
 		conservative() {
 			mode = "conservative";
@@ -824,7 +827,7 @@ export function av1Adapter(width: number, height: number, log?: (msg: string) =>
 			if (!pb) throw new Error("no picture parameters");
 			const pp = parseVaAv1PicParams(pb.data);
 			if (pp.profile !== 0) throw new Error(`profile ${pp.profile} (only Main, profile 0, is supported)`);
-			if (pp.bitDepthIdx !== 0) throw new Error(`a bit depth of ${[8, 10, 12][pp.bitDepthIdx] ?? "?"} (only 8 is supported)`);
+			if (pp.bitDepthIdx > 1) throw new Error(`a bit depth of ${[8, 10, 12][pp.bitDepthIdx] ?? "?"} (only 8 and 10 are supported)`);
 			if (pp.mono) throw new Error("monochrome is not supported");
 			if (pp.ssx !== 1 || pp.ssy !== 1) throw new Error("only 4:2:0 is supported");
 			if (pp.largeScaleTile) throw new Error("large-scale tile is not supported");
@@ -843,6 +846,7 @@ export function av1Adapter(width: number, height: number, log?: (msg: string) =>
 				enableFilterIntra: pp.enableFilterIntra, enableIntraEdge: pp.enableIntraEdge, enableInterintra: pp.enableInterintra, enableMasked: pp.enableMasked,
 				enableDualFilter: pp.enableDualFilter, enableOrderHint: pp.enableOrderHint, enableJntComp: pp.enableJntComp, orderHintBits: pp.orderHintBits, enableCdef: pp.enableCdef,
 				colorRange: pp.colorRange, chromaSamplePosition: pp.chromaSamplePosition, filmGrainPresent: pp.filmGrainPresent,
+				...(pp.bitDepthIdx === 1 ? { tenBit: true } : {}),
 			};
 			if (key) {
 				s.maxWidth = Math.max(width, pp.width);
@@ -856,7 +860,7 @@ export function av1Adapter(width: number, height: number, log?: (msg: string) =>
 					if (!seq) throw new Error("the stream does not start with a key frame");
 					throw new Error("a new sequence header in an inter frame");
 				}
-				reconfigure = seq !== null && av1CodecString(seq.level) !== av1CodecString(s.level);
+				reconfigure = seq !== null && av1CodecString(seq.level, seq.tenBit) !== av1CodecString(s.level, s.tenBit);
 				seq = s;
 				seqKey = k;
 				seqObu = obu(OBU_SEQUENCE_HEADER, writeSequenceHeader(s));

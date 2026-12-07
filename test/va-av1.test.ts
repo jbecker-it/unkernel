@@ -82,6 +82,24 @@ test("AV1 sequence header: the fields read back; levels and codec strings", () =
 	assert.deepEqual([r.u(1), r.u(1), r.u(1), r.u(1), r.u(2), r.u(1), r.u(1)], [0, 0, 0, 0, 0, 1, 1], "8 bits, colour, separate_uv_delta_q, film grain");
 	assert.deepEqual([av1Level(1920, 1080), av1Level(3840, 2160), av1Level(320, 240)], [8, 12, 0]);
 	assert.equal(av1CodecString(8), "av01.0.08M.08");
+	assert.equal(av1CodecString(8, true), "av01.0.08M.10");
+	// 10 bits: high_bitdepth set, the rest the same
+	const h8 = writeSequenceHeader(seq), h10 = writeSequenceHeader({ ...seq, tenBit: true });
+	assert.equal(h10.length, h8.length);
+	let diff = 0;
+	for (let i = 0; i < h8.length; i++) for (let x = h8[i]! ^ h10[i]!; x; x &= x - 1) diff++;
+	assert.equal(diff, 1, "only high_bitdepth differs");
+	const r10 = new BitReader(h10);
+	r10.u(29), r10.u(8), r10.u(32), r10.u(9), r10.u(4), r10.u(3), r10.u(3); // as read above, up to color_config
+	assert.equal(r10.u(1), 1, "high_bitdepth");
+});
+
+test("AV1 at 10 bits: the sequence header and the codec string say so; 12 bits refused", () => {
+	const a = av1Adapter(64, 64);
+	const [c] = a.picture(av1Pic(1, [], { bitDepth: 1 }));
+	assert.ok(c!.key);
+	assert.equal((a.config() as { codec: string }).codec, "av01.0.00M.10");
+	assert.throws(() => av1Adapter(64, 64).picture(av1Pic(1, [], { bitDepth: 2 })), /bit depth of 12/);
 });
 
 /** An AV1 picture as ffmpeg's vaapi_av1.c sends it: 64x64, one tile of tag bytes, order hints of 7 bits. */
@@ -172,11 +190,10 @@ test("AV1 slots: a picture goes into a slot the app no longer uses; with none fr
 	assert.equal(f.data[4]! >> 7, 1, "show_existing_frame");
 });
 
-test("AV1 refusals: hidden key frames, large-scale tile, 10 bits", () => {
+test("AV1 refusals: hidden key frames, large-scale tile", () => {
 	const a = av1Adapter(64, 64);
 	assert.throws(() => a.picture(av1Pic(1, [], { show: false })), /hidden key frames/);
 	assert.throws(() => a.picture(av1Pic(1, [], { lst: true })), /large-scale tile/);
-	assert.throws(() => a.picture(av1Pic(1, [], { bitDepth: 1 })), /bit depth of 10/);
 	assert.throws(() => av1Adapter(64, 64).picture(av1Pic(2, [1, 1, 1, 1, 1, 1, 1, 1])), /start with a key frame/);
 });
 

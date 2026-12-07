@@ -72,7 +72,7 @@
 
 #define KWVA_EXPORT __attribute__((visibility("default")))
 #define KWVA_PORT 1024
-#define KWVA_VERSION 5
+#define KWVA_VERSION 6
 #define MAX_PROFILES 12
 /* the largest frame either way (va/PROTOCOL.md): a picture's buffers, or a picture read back */
 #define MAX_FRAME (64u << 20)
@@ -287,6 +287,8 @@ struct codec {
 	 */
 	uint32_t enc_pic_min, enc_seq_min;
 	size_t enc_coded_off;
+	/* its surfaces' format: 0 YUV420 (NV12), 1 YUV420_10 (P010) */
+	int p10;
 };
 
 static void vp9_refs(const void *p, VASurfaceID *out)
@@ -361,6 +363,16 @@ static const struct codec codecs[] = {
 		.enc_seq_min = offsetof(VAEncSequenceParameterBufferVP9, va_reserved),
 		.enc_coded_off = offsetof(VAEncPictureParameterBufferVP9, coded_buf),
 	},
+	{
+		/* VP9 profile 2 at 10 bits: P010 surfaces (va/PROTOCOL.md "get") */
+		.profile = VAProfileVP9Profile2,
+		.name = "vp9.2",
+		.min_size = {[VAPictureParameterBufferType] = sizeof(VADecPictureParameterBufferVP9),
+			     [VASliceParameterBufferType] = sizeof(VASliceParameterBufferVP9)},
+		.nrefs = 8,
+		.refs = vp9_refs,
+		.p10 = 1,
+	},
 	H264_CODEC(VAProfileH264ConstrainedBaseline, "h264.cb"),
 	H264_CODEC(VAProfileH264Main, "h264.main"),
 	H264_CODEC(VAProfileH264High, "h264.high"),
@@ -383,6 +395,16 @@ static const struct codec codecs[] = {
 			     [VASliceParameterBufferType] = offsetof(VASliceParameterBufferHEVC, va_reserved)},
 		.nrefs = 15,
 		.refs = hevc_refs,
+	},
+	{
+		.profile = VAProfileHEVCMain10,
+		.name = "hevc.main10",
+		.min_size = {[VAPictureParameterBufferType] = offsetof(VAPictureParameterBufferHEVC, va_reserved),
+			     [VAIQMatrixBufferType] = offsetof(VAIQMatrixBufferHEVC, va_reserved),
+			     [VASliceParameterBufferType] = offsetof(VASliceParameterBufferHEVC, va_reserved)},
+		.nrefs = 15,
+		.refs = hevc_refs,
+		.p10 = 1,
 	},
 };
 #define NCODECS (int)(sizeof codecs / sizeof codecs[0])
@@ -494,6 +516,7 @@ struct kw_config {
 	const struct codec *codec; /* NULL: video processing (VAProfileNone, VAEntrypointVideoProc) */
 	int enc;		   /* VAEntrypointEncSlice */
 	uint32_t rc;		   /* encode: the rate control mode (VA_RC_CQP, VA_RC_CBR, VA_RC_VBR) */
+	uint32_t rt;		   /* decode: the surface formats it takes (VA_RT_FORMAT_*) */
 };
 
 enum { PIC_NONE, PIC_PENDING, PIC_READY, PIC_FAILED };
@@ -563,6 +586,7 @@ struct kw_surface {
 	int users;     /* callers waiting on it or reading into it */
 	int doomed;    /* destroyed while used: freed by the last user */
 	int rgb;       /* BGRX (VA_RT_FORMAT_RGB32): a video processing output; its store is BGRX, pitch w * 4 */
+	int p10;       /* P010 (VA_RT_FORMAT_YUV420_10): a 10-bit picture; its store is P010 in yuv_layout(), 2 bytes a sample */
 	struct store st;
 	/*
 	 * Pixels the guest wrote (vaPutImage, a derived image mapped for
@@ -657,6 +681,7 @@ struct drv {
 	int failures; /* pictures that failed on the host */
 	int can_export; /* the host fills exported surfaces (hello "export") */
 	int can_put;	/* and takes the guest's pixels of one (hello "put") */
+	int av1_10;	/* the host decodes AV1 Main at 10 bits too (hello profile "av1.0.10"): P010 surfaces for VAProfileAV1Profile0 */
 	int drm_fd, drm_tried; /* our own open of the render node, for exports; -1: none */
 	/* encode (hello "encode"): the profiles the host encodes, the rate control modes of each (VA_RC_*), pictures in flight */
 	VAProfile enc_profiles[MAX_PROFILES];
@@ -1069,34 +1094,68 @@ static const struct codec *codec_of(VAProfile p)
 	return NULL;
 }
 
+/* the surface formats a decode profile takes: NV12, or P010 for the 10-bit ones (AV1 Main: both where the host decodes 10 bits) */
+static uint32_t dec_rt(struct drv *d, VAProfile p)
+{
+	const struct codec *c = codec_of(p);
+	if (c && c->p10)
+		return VA_RT_FORMAT_YUV420_10;
+	if (p == VAProfileAV1Profile0 && d->av1_10)
+		return VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10;
+	return VA_RT_FORMAT_YUV420;
+}
+
 /* ---- surface pixel storage ---- */
 
-/* NV12 as both sides lay it out (va/PROTOCOL.md "get"): pitch a multiple of 64, UV right after Y */
-static void nv12_layout(int w, int h, uint32_t *pitch, uint32_t *uv, size_t *size)
+/*
+ * NV12 (bps 1) and P010 (bps 2: 16-bit little-endian samples, the value in
+ * the top 10 bits) as both sides lay them out (va/PROTOCOL.md "get"): pitch
+ * in bytes a multiple of 64, the interleaved CbCr plane right after Y
+ */
+static void yuv_layout(int w, int h, int bps, uint32_t *pitch, uint32_t *uv, size_t *size)
 {
-	uint32_t p = ((uint32_t)w + 63) & ~63u;
+	uint32_t p = ((uint32_t)w * (uint32_t)bps + 63) & ~63u;
 	*pitch = p;
 	*uv = p * (uint32_t)h;
 	*size = (size_t)p * h + (size_t)p * ((h + 1) / 2);
 }
 
-static void fill_flat(uint8_t *p, int w, int h, int y)
+static void nv12_layout(int w, int h, uint32_t *pitch, uint32_t *uv, size_t *size)
+{
+	yuv_layout(w, h, 1, pitch, uv, size);
+}
+
+/* bytes a sample of the surface's YUV store */
+static int surface_bps(const struct kw_surface *s)
+{
+	return s->p10 ? 2 : 1;
+}
+
+/* a flat picture of luma y (8-bit value) and grey chroma; P010 with the value in the top byte */
+static void fill_flat(uint8_t *p, int w, int h, int bps, int y)
 {
 	uint32_t pitch, uv;
 	size_t size;
-	nv12_layout(w, h, &pitch, &uv, &size);
-	memset(p, y, uv);
-	memset(p + uv, 128, size - uv);
+	yuv_layout(w, h, bps, &pitch, &uv, &size);
+	if (bps == 1) {
+		memset(p, y, uv);
+		memset(p + uv, 128, size - uv);
+		return;
+	}
+	for (size_t i = 0; i + 1 < size; i += 2) {
+		p[i] = 0;
+		p[i + 1] = i < uv ? (uint8_t)y : 128;
+	}
 }
 
-/* a surface's store: NV12 in nv12_layout(), or BGRX (pitch w * 4) for a BGRX surface */
+/* a surface's store: NV12 or P010 in yuv_layout(), or BGRX (pitch w * 4) for a BGRX surface */
 static size_t store_size(const struct kw_surface *s)
 {
 	uint32_t pitch, uv;
 	size_t size;
 	if (s->rgb)
 		return (size_t)s->w * s->h * 4;
-	nv12_layout(s->w, s->h, &pitch, &uv, &size);
+	yuv_layout(s->w, s->h, surface_bps(s), &pitch, &uv, &size);
 	return size;
 }
 
@@ -1114,7 +1173,7 @@ static void store_black(struct kw_surface *s, int y)
 	if (s->rgb)
 		fill_bgrx_black(s->st.pix, store_size(s));
 	else
-		fill_flat(s->st.pix, s->w, s->h, y);
+		fill_flat(s->st.pix, s->w, s->h, surface_bps(s), y);
 }
 
 static uint8_t *store_pixels(struct kw_surface *s)
@@ -1318,26 +1377,46 @@ static VAStatus surface_wait(struct drv *d, struct kw_surface *s, uint64_t timeo
 	return d->dead ? VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_ERROR_TIMEDOUT;
 }
 
-/* a picture of the reply's layout into the surface's: top left, the rest black */
-static void store_repack(struct kw_surface *s, const uint8_t *src, size_t len, int rw, int rh, const double *pitches,
+/* n samples of sbps bytes each into dbps bytes each: copied, widened (the value in the top byte) or rounded to the top 8 bits */
+static void samples_copy(uint8_t *dst, int dbps, const uint8_t *src, int sbps, size_t n)
+{
+	if (dbps == sbps)
+		memcpy(dst, src, n * (size_t)sbps);
+	else if (dbps == 2)
+		for (size_t i = 0; i < n; i++)
+			dst[2 * i] = 0, dst[2 * i + 1] = src[i];
+	else
+		for (size_t i = 0; i < n; i++) {
+			unsigned v = ((unsigned)src[2 * i + 1] << 8 | src[2 * i]) + 128;
+			dst[i] = v > 0xffff ? 255 : (uint8_t)(v >> 8);
+		}
+}
+
+/*
+ * A picture of the reply's layout (NV12, or P010 with sbps 2) into the
+ * surface's (its own bytes a sample): top left, the rest black; 8-bit
+ * pictures widened into a P010 surface, 10-bit ones rounded into an NV12 one
+ */
+static void store_repack(struct kw_surface *s, const uint8_t *src, size_t len, int sbps, int rw, int rh, const double *pitches,
 			 const double *offsets)
 {
 	uint32_t dp, duv;
 	size_t dsize;
-	nv12_layout(s->w, s->h, &dp, &duv, &dsize);
-	fill_flat(s->st.pix, s->w, s->h, 16);
+	int dbps = surface_bps(s);
+	yuv_layout(s->w, s->h, dbps, &dp, &duv, &dsize);
+	fill_flat(s->st.pix, s->w, s->h, dbps, 16);
 	size_t sp0 = (size_t)pitches[0], sp1 = (size_t)pitches[1], so1 = (size_t)offsets[1], so0 = (size_t)offsets[0];
-	size_t cw = (size_t)(rw < s->w ? rw : s->w);
+	size_t cw = (size_t)(rw < s->w ? rw : s->w); /* samples a row, even */
 	cw = (cw + 1) & ~(size_t)1;
 	int ch = rh < s->h ? rh : s->h;
-	if (cw > sp0 || cw > sp1 || cw > dp)
+	if (cw * sbps > sp0 || cw * sbps > sp1 || cw * dbps > dp)
 		return;
 	for (int y = 0; y < ch; y++)
-		if (so0 + (size_t)y * sp0 + cw <= len)
-			memcpy(s->st.pix + (size_t)y * dp, src + so0 + (size_t)y * sp0, cw);
+		if (so0 + (size_t)y * sp0 + cw * sbps <= len)
+			samples_copy(s->st.pix + (size_t)y * dp, dbps, src + so0 + (size_t)y * sp0, sbps, cw);
 	for (int y = 0; y < (ch + 1) / 2; y++)
-		if (so1 + (size_t)y * sp1 + cw <= len)
-			memcpy(s->st.pix + duv + (size_t)y * dp, src + so1 + (size_t)y * sp1, cw);
+		if (so1 + (size_t)y * sp1 + cw * sbps <= len)
+			samples_copy(s->st.pix + duv + (size_t)y * dp, dbps, src + so1 + (size_t)y * sp1, sbps, cw);
 }
 
 /* a BGRX picture of the reply's size into a BGRX surface's store: top left, the rest black */
@@ -1383,7 +1462,7 @@ static VAStatus store_fetch(struct drv *d, VASurfaceID id, struct kw_surface *s)
 	}
 	uint32_t pitch, uv;
 	size_t size;
-	nv12_layout(s->w, s->h, &pitch, &uv, &size);
+	yuv_layout(s->w, s->h, surface_bps(s), &pitch, &uv, &size);
 	if (s->rgb)
 		size = store_size(s);
 	struct jb b = {0};
@@ -1451,10 +1530,12 @@ static VAStatus store_fetch(struct drv *d, VASurfaceID id, struct kw_surface *s)
 		int sane = 1;
 		for (int i = 0; i < 2; i++)
 			sane &= pitches[i] >= 0 && pitches[i] <= MAX_FRAME && offsets[i] >= 0 && offsets[i] <= MAX_FRAME;
-		if (strcmp(fmt, "NV12") || np != 2 || no != 2 || rw <= 0 || rh <= 0 || !sane) {
+		/* NV12, or P010 (a 10-bit picture): either goes into either kind of surface, converted */
+		int sbps = !strcmp(fmt, "P010") ? 2 : !strcmp(fmt, "NV12") ? 1 : 0;
+		if (!sbps || np != 2 || no != 2 || rw <= 0 || rh <= 0 || !sane) {
 			kw_err("a picture from the host in a form the driver does not read (%s %dx%d); black instead", fmt, rw, rh);
-			fill_flat(s->st.pix, s->w, s->h, 16);
-		} else if (rw == s->w && rh == s->h && pitches[0] == pitch && pitches[1] == pitch && offsets[0] == 0 &&
+			fill_flat(s->st.pix, s->w, s->h, surface_bps(s), 16);
+		} else if (sbps == surface_bps(s) && rw == s->w && rh == s->h && pitches[0] == pitch && pitches[1] == pitch && offsets[0] == 0 &&
 			   offsets[1] == uv && rep->binlen == size) {
 			if (!rep->in_place)
 				memcpy(s->st.pix, rep->bin, size);
@@ -1470,9 +1551,9 @@ static VAStatus store_fetch(struct drv *d, VASurfaceID id, struct kw_surface *s)
 				memcpy(tmp, rep->bin, rep->binlen);
 				src = tmp;
 			}
-			store_repack(s, src, rep->binlen, rw, rh, pitches, offsets);
+			store_repack(s, src, rep->binlen, sbps, rw, rh, pitches, offsets);
 			free(tmp);
-			kw_log("surface %#x is %dx%d, its picture %dx%d", id, s->w, s->h, rw, rh);
+			kw_log("surface %#x is %dx%d %s, its picture %dx%d %s", id, s->w, s->h, s->p10 ? "P010" : "NV12", rw, rh, fmt);
 		}
 	}
 	reply_free(rep);
@@ -1622,7 +1703,7 @@ static VAStatus kw_GetConfigAttributes(VADriverContextP ctx, VAProfile profile, 
 	for (int i = 0; i < n; i++) {
 		switch (attribs[i].type) {
 		case VAConfigAttribRTFormat:
-			attribs[i].value = VA_RT_FORMAT_YUV420;
+			attribs[i].value = dec_rt(d, profile);
 			break;
 		case VAConfigAttribMaxPictureWidth:
 			attribs[i].value = d->max_w;
@@ -1681,13 +1762,15 @@ static VAStatus kw_CreateConfig(VADriverContextP ctx, VAProfile profile, VAEntry
 		return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
 	if (!vpp && ep != VAEntrypointVLD)
 		return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+	uint32_t rt = vpp ? VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_RGB32 : dec_rt(d, profile);
 	for (int i = 0; i < n; i++)
-		if (attribs[i].type == VAConfigAttribRTFormat && !(attribs[i].value & (VA_RT_FORMAT_YUV420 | (vpp ? VA_RT_FORMAT_RGB32 : 0))))
+		if (attribs[i].type == VAConfigAttribRTFormat && !(attribs[i].value & rt))
 			return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 	struct kw_config *c = calloc(1, sizeof *c);
 	if (!c)
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 	c->codec = vpp ? NULL : codec_of(profile);
+	c->rt = rt;
 	LOCK(d);
 	*id = tab_add(&d->configs, c);
 	UNLOCK(d);
@@ -1720,7 +1803,7 @@ static VAStatus kw_QueryConfigAttributes(VADriverContextP ctx, VAConfigID id, VA
 		*profile = c->codec ? c->codec->profile : VAProfileNone;
 		*ep = c->enc ? VAEntrypointEncSlice : c->codec ? VAEntrypointVLD : VAEntrypointVideoProc;
 		attribs[0].type = VAConfigAttribRTFormat;
-		attribs[0].value = c->codec ? VA_RT_FORMAT_YUV420 : VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_RGB32;
+		attribs[0].value = c->enc ? VA_RT_FORMAT_YUV420 : c->rt;
 		*n = 1;
 		if (c->enc) {
 			attribs[1].type = VAConfigAttribRateControl;
@@ -1863,7 +1946,11 @@ static VAStatus kw_CreateSurfaces2(VADriverContextP ctx, unsigned int format, un
 	struct drv *d = DRV(ctx);
 	/* BGRX surfaces: video processing outputs, for export (mpv's --vo=dmabuf-wayland on a compositor without NV12) */
 	int rgb = format == VA_RT_FORMAT_RGB32;
-	if (format != VA_RT_FORMAT_YUV420 && !(rgb && vpp_ok(d, ctx)))
+	/* P010 surfaces: 10-bit decode targets, where the host offers a 10-bit profile */
+	int p10 = format == VA_RT_FORMAT_YUV420_10;
+	if (p10 && !profile_ok(d, VAProfileVP9Profile2) && !profile_ok(d, VAProfileHEVCMain10) && !d->av1_10)
+		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+	if (format != VA_RT_FORMAT_YUV420 && !p10 && !(rgb && vpp_ok(d, ctx)))
 		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 	if (!width || !height || width > (unsigned)d->max_w || height > (unsigned)d->max_h)
 		return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
@@ -1871,7 +1958,7 @@ static VAStatus kw_CreateSurfaces2(VADriverContextP ctx, unsigned int format, un
 	int prime = 0;
 	for (unsigned i = 0; i < nattribs; i++) {
 		if (attribs[i].type == VASurfaceAttribPixelFormat && (attribs[i].flags & VA_SURFACE_ATTRIB_SETTABLE) &&
-		    attribs[i].value.value.i != (rgb ? VA_FOURCC_BGRX : VA_FOURCC_NV12))
+		    attribs[i].value.value.i != (rgb ? VA_FOURCC_BGRX : p10 ? VA_FOURCC_P010 : VA_FOURCC_NV12))
 			return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
 		if (attribs[i].type == VASurfaceAttribMemoryType && (attribs[i].flags & VA_SURFACE_ATTRIB_SETTABLE)) {
 			if (attribs[i].value.value.i == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
@@ -1884,8 +1971,8 @@ static VAStatus kw_CreateSurfaces2(VADriverContextP ctx, unsigned int format, un
 			desc = attribs[i].value.value.p;
 	}
 	/* the app's dma-bufs: one NV12 surface (an encode input) */
-	if (prime && (!desc || num != 1 || rgb))
-		return rgb ? VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT : VA_STATUS_ERROR_INVALID_PARAMETER;
+	if (prime && (!desc || num != 1 || rgb || p10))
+		return rgb || p10 ? VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT : VA_STATUS_ERROR_INVALID_PARAMETER;
 	LOCK(d);
 	struct kw_import *imp = NULL;
 	if (prime) {
@@ -1901,6 +1988,7 @@ static VAStatus kw_CreateSurfaces2(VADriverContextP ctx, unsigned int format, un
 			s->w = width;
 			s->h = height;
 			s->rgb = rgb;
+			s->p10 = p10;
 			s->imp = imp;
 		} else
 			import_free(imp);
@@ -2420,7 +2508,7 @@ static VAStatus enc_end(struct drv *d, VAContextID context, struct kw_context *k
 	VASurfaceID sid = k->target;
 	if (!k->have_pic)
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
-	if (s->rgb)
+	if (s->rgb || s->p10)
 		return VA_STATUS_ERROR_INVALID_SURFACE;
 	/* a readback of the surface in flight: its pixels are then here (and the host's are gone) */
 	s->users++;
@@ -2680,6 +2768,15 @@ static VAStatus kw_PutSurface(VADriverContextP ctx, VASurfaceID s, void *draw, s
 
 static const VAImageFormat nv12_format = {.fourcc = VA_FOURCC_NV12, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 12};
 
+/* P010 where a 10-bit profile is offered: its surfaces read back (ffmpeg's p010 frames, mpv's vaapi-copy) */
+static const VAImageFormat p010_format = {.fourcc = VA_FOURCC_P010, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 24};
+
+/* whether a 10-bit profile is offered (P010 surfaces and images) */
+static int p10_ok(struct drv *d)
+{
+	return profile_ok(d, VAProfileVP9Profile2) || profile_ok(d, VAProfileHEVCMain10) || d->av1_10;
+}
+
 /* BGRX where video processing is offered: its surfaces (ffmpeg's frames of bgr0 need the format listed; images of it read BGRX surfaces back) */
 static const VAImageFormat bgrx_format = {.fourcc = VA_FOURCC_BGRX, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 32, .depth = 24,
 					  .red_mask = 0x00ff0000, .green_mask = 0x0000ff00, .blue_mask = 0x000000ff};
@@ -2688,17 +2785,20 @@ static VAStatus kw_QueryImageFormats(VADriverContextP ctx, VAImageFormat *list, 
 {
 	list[0] = nv12_format;
 	*num = 1;
+	if (p10_ok(DRV(ctx)))
+		list[(*num)++] = p010_format;
 	if (vpp_ok(DRV(ctx), ctx))
 		list[(*num)++] = bgrx_format;
 	return VA_STATUS_SUCCESS;
 }
 
-static void nv12_image(VAImage *img, int w, int h)
+/* an NV12 image, or with bps 2 a P010 one, in yuv_layout() */
+static void yuv_image(VAImage *img, int w, int h, int bps)
 {
 	uint32_t pitch, uv;
 	size_t size;
-	nv12_layout(w, h, &pitch, &uv, &size);
-	img->format = nv12_format;
+	yuv_layout(w, h, bps, &pitch, &uv, &size);
+	img->format = bps == 2 ? p010_format : nv12_format;
 	img->width = w;
 	img->height = h;
 	img->num_planes = 2;
@@ -2723,8 +2823,8 @@ static void bgrx_image(VAImage *img, int w, int h)
 static VAStatus kw_CreateImage(VADriverContextP ctx, VAImageFormat *format, int width, int height, VAImage *image)
 {
 	struct drv *d = DRV(ctx);
-	int rgb = format->fourcc == VA_FOURCC_BGRX && vpp_ok(d, ctx);
-	if (format->fourcc != VA_FOURCC_NV12 && !rgb)
+	int rgb = format->fourcc == VA_FOURCC_BGRX && vpp_ok(d, ctx), p10 = format->fourcc == VA_FOURCC_P010 && p10_ok(d);
+	if (format->fourcc != VA_FOURCC_NV12 && !rgb && !p10)
 		return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
 	if (width <= 0 || height <= 0 || width > 16384 || height > 16384)
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
@@ -2733,7 +2833,7 @@ static VAStatus kw_CreateImage(VADriverContextP ctx, VAImageFormat *format, int 
 	if (im && rgb)
 		bgrx_image(&im->image, width, height);
 	else if (im)
-		nv12_image(&im->image, width, height);
+		yuv_image(&im->image, width, height, p10 ? 2 : 1);
 	if (!im || !b || !(b->data = malloc(im->image.data_size))) {
 		free(im);
 		free(b);
@@ -2775,7 +2875,7 @@ static VAStatus kw_DeriveImage(VADriverContextP ctx, VASurfaceID surface, VAImag
 	if (im && s->rgb)
 		bgrx_image(&im->image, s->w, s->h);
 	else if (im)
-		nv12_image(&im->image, s->w, s->h);
+		yuv_image(&im->image, s->w, s->h, surface_bps(s));
 	if (im && b) {
 		im->derived = surface;
 		b->type = VAImageBufferType;
@@ -2832,7 +2932,8 @@ static VAStatus kw_GetImage(VADriverContextP ctx, VASurfaceID surface, int x, in
 	struct kw_image *im = tab_get(&d->images, image);
 	struct kw_buffer *b = im ? tab_get(&d->buffers, im->image.buf) : NULL;
 	VAStatus st = !s ? VA_STATUS_ERROR_INVALID_SURFACE : !b || b->detached ? VA_STATUS_ERROR_INVALID_IMAGE
-		: s->rgb != (im->image.format.fourcc == VA_FOURCC_BGRX) ? VA_STATUS_ERROR_INVALID_IMAGE_FORMAT : VA_STATUS_SUCCESS;
+		: s->rgb != (im->image.format.fourcc == VA_FOURCC_BGRX) || s->p10 != (im->image.format.fourcc == VA_FOURCC_P010) ? VA_STATUS_ERROR_INVALID_IMAGE_FORMAT
+		: VA_STATUS_SUCCESS;
 	if (st == VA_STATUS_SUCCESS && (x < 0 || y < 0 || (uint64_t)x + width > (unsigned)s->w || (uint64_t)y + height > (unsigned)s->h ||
 					 width > im->image.width || height > im->image.height))
 		st = VA_STATUS_ERROR_INVALID_PARAMETER;
@@ -2859,16 +2960,18 @@ static VAStatus kw_GetImage(VADriverContextP ctx, VASurfaceID surface, int x, in
 			UNLOCK(d);
 			return st;
 		}
+		/* NV12 or P010: bps bytes a sample */
 		uint32_t pitch, uv;
 		size_t size;
-		nv12_layout(s->w, s->h, &pitch, &uv, &size);
+		unsigned bps = (unsigned)surface_bps(s);
+		yuv_layout(s->w, s->h, (int)bps, &pitch, &uv, &size);
 		const uint8_t *sy = s->st.pix, *suv = s->st.pix + uv;
 		uint8_t *dy = b->data + im->image.offsets[0], *duv = b->data + im->image.offsets[1];
 		for (unsigned r = 0; r < height; r++)
-			memcpy(dy + r * im->image.pitches[0], sy + (size_t)(y + r) * pitch + x, width);
-		int x2 = x & ~1, y2 = y / 2;
-		unsigned cw = (width + 1) & ~1u;
-		if ((unsigned)x2 + cw > pitch)
+			memcpy(dy + r * im->image.pitches[0], sy + (size_t)(y + r) * pitch + (size_t)x * bps, (size_t)width * bps);
+		unsigned x2 = (unsigned)(x & ~1) * bps, y2 = y / 2;
+		unsigned cw = ((width + 1) & ~1u) * bps;
+		if (x2 + cw > pitch)
 			cw = pitch - x2;
 		for (unsigned r = 0; r < (height + 1) / 2; r++)
 			memcpy(duv + r * im->image.pitches[1], suv + (size_t)(y2 + r) * pitch + x2, cw);
@@ -2891,7 +2994,8 @@ static VAStatus kw_PutImage(VADriverContextP ctx, VASurfaceID surface, VAImageID
 	struct kw_image *im = tab_get(&d->images, image);
 	struct kw_buffer *b = im ? tab_get(&d->buffers, im->image.buf) : NULL;
 	VAStatus st = !s ? VA_STATUS_ERROR_INVALID_SURFACE : !b || b->detached ? VA_STATUS_ERROR_INVALID_IMAGE
-		: s->rgb != (im->image.format.fourcc == VA_FOURCC_BGRX) ? VA_STATUS_ERROR_INVALID_IMAGE_FORMAT : VA_STATUS_SUCCESS;
+		: s->rgb != (im->image.format.fourcc == VA_FOURCC_BGRX) || s->p10 != (im->image.format.fourcc == VA_FOURCC_P010) ? VA_STATUS_ERROR_INVALID_IMAGE_FORMAT
+		: VA_STATUS_SUCCESS;
 	if (st == VA_STATUS_SUCCESS && s->imp)
 		st = VA_STATUS_ERROR_OPERATION_FAILED; /* the app's dma-bufs: the driver does not write them */
 	if (st == VA_STATUS_SUCCESS && (sw != dw || sh != dh))
@@ -2932,13 +3036,16 @@ static VAStatus kw_PutImage(VADriverContextP ctx, VASurfaceID surface, VAImageID
 			memcpy(s->st.pix + (size_t)(dy + r) * dp + (size_t)dx * 4, b->data + im->image.offsets[0] + (size_t)(sy + r) * im->image.pitches[0] + (size_t)sx * 4,
 			       (size_t)dw * 4);
 	} else {
+		/* NV12 or P010: bps bytes a sample */
 		uint32_t pitch, uv;
 		size_t size;
-		nv12_layout(s->w, s->h, &pitch, &uv, &size);
+		unsigned bps = (unsigned)surface_bps(s);
+		yuv_layout(s->w, s->h, (int)bps, &pitch, &uv, &size);
 		for (unsigned r = 0; r < dh; r++)
-			memcpy(s->st.pix + (size_t)(dy + r) * pitch + dx, b->data + im->image.offsets[0] + (size_t)(sy + r) * im->image.pitches[0] + sx, dw);
+			memcpy(s->st.pix + (size_t)(dy + r) * pitch + (size_t)dx * bps, b->data + im->image.offsets[0] + (size_t)(sy + r) * im->image.pitches[0] + (size_t)sx * bps,
+			       (size_t)dw * bps);
 		/* CbCr pairs from even columns; rows of the half-height plane */
-		unsigned dx2 = dx & ~1, sx2 = sx & ~1, cw = (dw + (dx & 1) + 1) & ~1u, rows = (dh + (dy & 1) + 1) / 2;
+		unsigned dx2 = (dx & ~1) * bps, sx2 = (sx & ~1) * bps, cw = ((dw + (dx & 1) + 1) & ~1u) * bps, rows = (dh + (dy & 1) + 1) / 2;
 		if (dx2 + cw > pitch)
 			cw = pitch - dx2;
 		if (sx2 + cw > im->image.pitches[1])
@@ -3045,7 +3152,7 @@ static VAStatus kw_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID confi
 	unsigned n = 0;
 	LOCK(d);
 	struct kw_config *cfg = tab_get(&d->configs, config);
-	int ok = cfg != NULL, vpp = cfg && !cfg->codec, enc = cfg && cfg->enc;
+	int ok = cfg != NULL, vpp = cfg && !cfg->codec, enc = cfg && cfg->enc, rt = cfg ? (int)cfg->rt : 0;
 	UNLOCK(d);
 	if (!ok)
 		return VA_STATUS_ERROR_INVALID_CONFIG;
@@ -3058,7 +3165,10 @@ static VAStatus kw_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID confi
 		a[n].value.value.i = (v);               \
 		n++;                                    \
 	} while (0)
-	ATTR(VASurfaceAttribPixelFormat, VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE, VA_FOURCC_NV12);
+	if (enc || (rt & VA_RT_FORMAT_YUV420))
+		ATTR(VASurfaceAttribPixelFormat, VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE, VA_FOURCC_NV12);
+	if (!enc && (rt & VA_RT_FORMAT_YUV420_10))
+		ATTR(VASurfaceAttribPixelFormat, VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE, VA_FOURCC_P010);
 	if (vpp)
 		ATTR(VASurfaceAttribPixelFormat, VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE, VA_FOURCC_BGRX);
 	ATTR(VASurfaceAttribMinWidth, VA_SURFACE_ATTRIB_GETTABLE, 16);
@@ -3212,6 +3322,11 @@ static VAStatus kw_ExportSurfaceHandle(VADriverContextP ctx, VASurfaceID id, uin
 	if (!s || s->imp) {
 		UNLOCK(d);
 		return VA_STATUS_ERROR_INVALID_SURFACE;
+	}
+	if (s->p10) {
+		/* P010 is not exported (the renderer's textures are 8-bit): apps read it back, or convert it with video processing */
+		UNLOCK(d);
+		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 	}
 	int fd = d->drm_fd, w = s->w, h = s->h, cw = (w + 1) / 2, ch = (h + 1) / 2, rgb = s->rgb, nobj = rgb ? 1 : 2;
 	s->users++;
@@ -3430,6 +3545,8 @@ static int hello(struct drv *d)
 			char name[32];
 			js_str(p, name, sizeof name);
 			p = js_skip(p);
+			if (!strcmp(name, "av1.0.10"))
+				d->av1_10 = 1;
 			const struct codec *c = codec_by_name(name);
 			if (c && d->nprofiles < MAX_PROFILES && !profile_ok(d, c->profile))
 				d->profiles[d->nprofiles++] = c->profile;
@@ -3457,8 +3574,10 @@ static int hello(struct drv *d)
 			d->enc_rc[d->nenc++] = rc;
 		}
 	}
-	kw_log("host: %s, %d profile(s), %d to encode, up to %dx%d%s%s", d->vendor, d->nprofiles, d->nenc, d->max_w, d->max_h, d->can_export ? ", export" : "",
-	       d->can_camera ? ", camera frames" : "");
+	if (!profile_ok(d, VAProfileAV1Profile0))
+		d->av1_10 = 0;
+	kw_log("host: %s, %d profile(s)%s, %d to encode, up to %dx%d%s%s", d->vendor, d->nprofiles, d->av1_10 ? " (AV1 at 10 bits too)" : "", d->nenc, d->max_w, d->max_h,
+	       d->can_export ? ", export" : "", d->can_camera ? ", camera frames" : "");
 	reply_free(rep);
 	return 0;
 }

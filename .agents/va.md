@@ -2,11 +2,12 @@
 
 `createKernel({ va: true })` in a browser with WebCodecs gives the guest a
 VA-API decoder, "kwva (WebCodecs)": hardware video decode as far as the
-guest can tell, done by the page's `VideoDecoder`. VP9 profile 0, H.264
-(Constrained Baseline, Main, High: 8-bit 4:2:0, progressive or MBAFF), AV1
-Main (8-bit 4:2:0) and HEVC Main (8-bit 4:2:0; offered only where
-`isConfigSupported` takes it, and its WebCodecs leg is unverified),
-decoded; pictures read back as NV12, or, with guest GL's virtio-gpu
+guest can tell, done by the page's `VideoDecoder`. VP9 profiles 0 and 2
+(2: 10-bit), H.264 (Constrained Baseline, Main, High: 8-bit 4:2:0,
+progressive or MBAFF), AV1 Main (8- and 10-bit 4:2:0), HEVC Main and Main
+10 (4:2:0; offered only where `isConfigSupported` takes it, and its
+WebCodecs leg is unverified), each where the browser's decoder takes it,
+decoded; pictures read back as NV12 (10-bit ones as P010), or, with guest GL's virtio-gpu
 device, exported as dmabufs that the host fills (Zero-copy output, below:
 mpv's `--hwdec=vaapi`). VP9 profile 0 encode where the page has a
 `VideoEncoder` for it (Encode, below: ffmpeg's `vp9_vaapi`), with the
@@ -57,15 +58,22 @@ app (ffmpeg, mpv) -> libva (Debian libva2 2.22) -> kw_drv_video.so (va/driver)
   printed once. Object ids carry their kind in the top 4 bits and a counter
   (never reused while it runs), so a stale id is invalid, never another
   object; destroying a surface detaches its derived images. Also
-  QuerySurfaceStatus, QueryImageFormats (NV12), Create/Derive/Get/
+  QuerySurfaceStatus, QueryImageFormats (NV12; P010 where a 10-bit
+  profile is offered), Create/Derive/Get/
   DestroyImage, Map/UnmapBuffer; ExportSurfaceHandle and video processing
-  (NV12 to BGRX) where the host can fill exported surfaces (Zero-copy
+  (NV12 or P010 to BGRX) where the host can fill exported surfaces (Zero-copy
   output). VP9 encode (Encode, below): VAEntrypointEncSlice, coded
   buffers, SyncBuffer, MapBuffer2, PutImage (no scaling); input surfaces
   made from the app's dma-bufs (DRM PRIME 2; Camera to encoder). No PutSurface
   or subpictures; decode RT
-  format YUV420 only (a 10-bit stream gets no surfaces: ffmpeg decodes it
-  in software). `KWVA_LINK` picks the link (`vsock:2:1024` default, `tcp:`,
+  formats YUV420 (NV12) and, for VAProfileVP9Profile2, VAProfileHEVCMain10
+  and VAProfileAV1Profile0 where the host offers `av1.0.10`, YUV420_10
+  (P010: surfaces, images, readback; not exported, so an importer such as
+  mpv's `--hwdec=vaapi` with `--vo=gpu` cannot take a 10-bit stream's
+  pictures; readback, as `vaapi-copy`, can; in the guest untried). A
+  picture's readback follows the decoder's frame: an 8-bit frame (a
+  decoder that gives 8-bit frames of a 10-bit stream, a stand-in) is
+  widened into a P010 surface, a 10-bit one rounded into an NV12 surface. `KWVA_LINK` picks the link (`vsock:2:1024` default, `tcp:`,
   `unix:`); `KWVA_CAMERA=0` sends camera buffers' pixels; `KWVA_DEBUG=1`
   logs; errors go to stderr (`kwva: ...`, each
   line once). Without a host (the option off, Node) vaInitialize fails
@@ -802,7 +810,9 @@ the camera's buffers, and the driver names the frame instead.
   ffmpeg's hwaccel does (VP9 only: superframes split, show_existing_frame
   read from the slot's surface, readback by vaDeriveImage and vaGetImage in
   turn) and prints each frame's MD5 as libvpx's test vectors' `.md5` files
-  do. `-e` (`va/test/va-export.h`) also exports each shown picture (before
+  do (profile 2 at 10 bits: P010 surfaces, the MD5 over the planes'
+  16-bit samples as libvpx's high-bitdepth `.md5` files have it; not with
+  `-e`). `-e` (`va/test/va-export.h`) also exports each shown picture (before
   its sync, as mpv), imports both planes as EGLImages (surfaceless EGL on
   the render node, libEGL loaded at run time), draws each plane as it is
   (must equal the readback exactly: 8-bit texels to 8-bit channels at texel
@@ -927,6 +937,24 @@ the camera's buffers, and the driver names the frame instead.
   configurations, frames/s and the guest's CPU a frame.
 
 ## Results
+
+10-bit (2026-12-07, a 4-CPU x86-64 container, Chrome for Testing 158
+headless, WebCodecs in software: libvpx and dav1d give I420P10 frames, no
+HEVC decoder; `test/va/relay.mjs` and the native driver, built against
+libva 2.22's headers; no guest):
+
+- `va-decode` on libvpx's vp92-2-20-10bit-yuv420 (160x90, 10 frames, one
+  hidden): every frame's MD5 equals libvpx's `.md5`; vp90-2-10-show-
+  existing-frame (8-bit) unchanged, exact.
+- ffmpeg 6.1 `-hwaccel vaapi` (Ubuntu's, libva 2.20: the driver also
+  exporting `__vaDriverInit_1_20` for it), framemd5 as yuv420p10le against
+  software decode: libaom's av1-1-b10-00-quantizer-00 (2 frames) and
+  av1-1-b10-23-film_grain-50 (10, grain applied) equal libdav1d's; a
+  libvpx VP9 profile 2 clip of 90 frames at 1280x720 equals libvpx's.
+- HEVC Main 10 (x265, 640x360, 60 frames, 3 B-frames): the access units
+  the adapter makes (`--stub-hevc --hold-extra 16 --dump`), decoded by
+  ffmpeg's hevc decoder, equal software decode of the original, every
+  frame (two reorder raises).
 
 This host: i7-10700K, Chromium 151 (Playwright's chromium-1234) WebCodecs
 (libvpx, FFmpeg's h264 and dav1d in software; no hardware decoder, no HEVC),
@@ -1253,13 +1281,19 @@ encode, also in worker mode then) (2026-11-25).
 
 ## Unsupported and open (2026-11-25)
 
-- Codecs: VP9 profile 0, H.264 Constrained Baseline, Main and High, AV1
-  Main 8-bit, HEVC Main 8-bit (WebCodecs leg unverified; offered only where
-  isConfigSupported says yes, e.g. Chrome with a hardware HEVC decoder,
-  Safari). VP8 is not offered (VA's VP8 slice data starts after the frame
+- Codecs: VP9 profiles 0 and 2 (10-bit), H.264 Constrained Baseline, Main
+  and High, AV1 Main 8- and 10-bit, HEVC Main and Main 10 (WebCodecs leg
+  unverified; offered only where isConfigSupported says yes, e.g. Chrome
+  with a hardware HEVC decoder, Safari). VP8 is not offered (VA's VP8 slice data starts after the frame
   tag and key frame header, and VA's picture parameters lack show_frame, so
-  the frame would need rebuilding). 10-bit (VP9 profile 2, AV1 10-bit, HEVC
-  Main10) needs P010 surfaces and readback: not offered.
+  the frame would need rebuilding). 12-bit (VP9 profile 2, AV1), 4:2:2 and
+  4:4:4 are refused. 10-bit pictures are read back as P010 but not
+  exported (P010 export would need 16-bit textures, R16 and RG16, in the
+  renderer: WebGL2's EXT_texture_norm16) nor encoded; video processing of
+  one rounds it to 8 bits first. A browser whose 10-bit frames copyTo()
+  refuses (format null, as a GPU frame may be) goes through the canvas
+  path: 8 bits, widened into the P010 surface; only Chromium's software
+  decoders (libvpx, dav1d: I420P10 frames) tried.
 - H.264 refused per picture with a reason (the first printed by the
   driver, the picture reads back as the last good one): field pictures
   (PAFF; MBAFF works), FMO, 4:2:2 and 4:4:4, more than 8 bits (High 10 and
@@ -1356,9 +1390,8 @@ encode, also in worker mode then) (2026-11-25).
   CLI) there is none. On a Wayland or X11 session libva may pick those
   backends first: `vainfo --display drm --device /dev/dri/renderD128`,
   ffmpeg `-hwaccel_device /dev/dri/renderD128`.
-- Profiles 1 to 3 of VP9 (4:4:4, 10-bit) are not offered; the
-  show_existing_frame the host adds is written for profiles 0 to 2; P010
-  is only reserved.
+- Profiles 1 and 3 of VP9 (4:4:4) are not offered; the
+  show_existing_frame the host adds is written for profiles 0 to 2.
 - Resolution changes inside a context: the picture comes back at its own
   size, top left in the surface, the rest black (ffmpeg makes a new
   context for H.264's).

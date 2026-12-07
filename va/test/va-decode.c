@@ -7,8 +7,10 @@
 // no picture but the output of the reference slot's surface, so hidden
 // frames are read back that way), reads every shown picture back
 // (vaDeriveImage and vaGetImage in turn) and prints each one's MD5 as
-// libvpx's test vectors' .md5 files have it (the I420 planes), then the
-// frames per second of the decode and readback. With -e (-E) each shown
+// libvpx's test vectors' .md5 files have it (the I420 planes; for profile 2
+// at 10 bits, P010 surfaces read back, the planes' 16-bit samples as libvpx
+// hashes them), then the frames per second of the decode and readback.
+// With -e (-E; 8-bit streams only) each shown
 // picture is also exported and drawn through EGL on the render node, its
 // planes and an RGB conversion compared with its readback (va-export.h).
 //
@@ -128,7 +130,7 @@ static unsigned rb(struct bits *b, int k)
 }
 
 struct vp9hdr {
-	int show_existing, idx, key, show, refresh;
+	int profile, show_existing, idx, key, show, refresh;
 };
 
 static void vp9_header(const uint8_t *p, size_t n, struct vp9hdr *h)
@@ -138,6 +140,7 @@ static void vp9_header(const uint8_t *p, size_t n, struct vp9hdr *h)
 	rb(&b, 2);
 	int profile = rb(&b, 1);
 	profile |= rb(&b, 1) << 1;
+	h->profile = profile;
 	if (profile == 3)
 		rb(&b, 1);
 	if ((h->show_existing = rb(&b, 1))) {
@@ -250,6 +253,18 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	int w = hdr[12] | hdr[13] << 8, h = hdr[14] | hdr[15] << 8;
+	/* the stream's profile, from its first frame: 2 is decoded into P010 surfaces */
+	uint8_t first[16];
+	struct vp9hdr fh0 = {0};
+	if (fread(first, 1, 16, f) == 16)
+		vp9_header(first + 12, 4, &fh0);
+	fseek(f, 32, SEEK_SET);
+	int p10 = fh0.profile == 2, bps = p10 ? 2 : 1;
+	if (fh0.profile == 1 || fh0.profile == 3 || (p10 && exp)) {
+		fprintf(stderr, "va-decode: VP9 profile %d%s is not supported\n", fh0.profile, p10 ? " with -e" : "");
+		return 2;
+	}
+	VAProfile vprof = p10 ? VAProfileVP9Profile2 : VAProfileVP9Profile0;
 
 	void *so = dlopen(drvpath, RTLD_NOW | RTLD_LOCAL);
 	if (!so) {
@@ -288,20 +303,21 @@ int main(int argc, char **argv)
 	CHECK(vt->vaQueryConfigProfiles(&c, profiles, &np));
 	int vp9 = 0;
 	for (int i = 0; i < np; i++)
-		vp9 |= profiles[i] == VAProfileVP9Profile0;
-	printf("profiles: %d%s\n", np, vp9 ? " (VP9 profile 0)" : "");
+		vp9 |= profiles[i] == vprof;
+	printf("profiles: %d%s\n", np, vp9 ? (p10 ? " (VP9 profile 2)" : " (VP9 profile 0)") : "");
 	if (!vp9)
 		return 1;
-	VAConfigAttrib rt = {VAConfigAttribRTFormat, VA_RT_FORMAT_YUV420};
+	unsigned rtf = p10 ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420, fourcc = p10 ? VA_FOURCC_P010 : VA_FOURCC_NV12;
+	VAConfigAttrib rt = {VAConfigAttribRTFormat, rtf};
 	VAConfigID cfg;
-	CHECK(vt->vaCreateConfig(&c, VAProfileVP9Profile0, VAEntrypointVLD, &rt, 1, &cfg));
+	CHECK(vt->vaCreateConfig(&c, vprof, VAEntrypointVLD, &rt, 1, &cfg));
 	VASurfaceAttrib sa = {.type = VASurfaceAttribPixelFormat, .flags = VA_SURFACE_ATTRIB_SETTABLE,
-			      .value = {.type = VAGenericValueTypeInteger, .value.i = VA_FOURCC_NV12}};
+			      .value = {.type = VAGenericValueTypeInteger, .value.i = (int)fourcc}};
 	VASurfaceID surf[NSURF];
-	CHECK(vt->vaCreateSurfaces2(&c, VA_RT_FORMAT_YUV420, w, h, surf, NSURF, &sa, 1));
+	CHECK(vt->vaCreateSurfaces2(&c, rtf, w, h, surf, NSURF, &sa, 1));
 	VAContextID vctx;
 	CHECK(vt->vaCreateContext(&c, cfg, w, h, VA_PROGRESSIVE, surf, NSURF, &vctx));
-	VAImageFormat fmt = {.fourcc = VA_FOURCC_NV12};
+	VAImageFormat fmt = {.fourcc = fourcc};
 	VAImage gimg;
 	CHECK(vt->vaCreateImage(&c, &fmt, w, h, &gimg));
 
@@ -310,7 +326,7 @@ int main(int argc, char **argv)
 		slot[i] = -1;
 	int next = 0, shown = 0, pictures = 0, fails = 0;
 	size_t cap = 0, bytes = 0;
-	uint8_t *buf = NULL, *i420 = malloc((size_t)w * h * 2);
+	uint8_t *buf = NULL, *i420 = malloc((size_t)w * h * 2 * bps);
 	double t0 = now();
 	uint8_t fh[12];
 	while ((maxframes < 0 || shown < maxframes) && fread(fh, 1, 12, f) == 12) {
@@ -339,7 +355,7 @@ int main(int argc, char **argv)
 						s = cand;
 				}
 				next = (s + 1) % NSURF;
-				VADecPictureParameterBufferVP9 pp = {.frame_width = w, .frame_height = h};
+				VADecPictureParameterBufferVP9 pp = {.frame_width = w, .frame_height = h, .profile = (uint8_t)vh.profile, .bit_depth = p10 ? 10 : 8};
 				pp.pic_fields.bits.frame_type = !vh.key;
 				pp.pic_fields.bits.show_frame = vh.show;
 				VASliceParameterBufferVP9 sp = {.slice_data_size = len[k], .slice_data_offset = 0,
@@ -389,17 +405,35 @@ int main(int argc, char **argv)
 				puv = (uint8_t *)map + dimg.offsets[1];
 				int cw = (w + 1) / 2, ch = (h + 1) / 2;
 				uint8_t *o = i420;
-				for (int y = 0; y < h; y++, o += w)
-					memcpy(o, py + (size_t)y * dimg.pitches[0], w);
-				uint8_t *u = o, *v = o + (size_t)cw * ch;
-				for (int y = 0; y < ch; y++)
-					for (int x = 0; x < cw; x++) {
-						u[y * cw + x] = puv[(size_t)y * dimg.pitches[1] + 2 * x];
-						v[y * cw + x] = puv[(size_t)y * dimg.pitches[1] + 2 * x + 1];
-					}
+				if (!p10) {
+					for (int y = 0; y < h; y++, o += w)
+						memcpy(o, py + (size_t)y * dimg.pitches[0], w);
+					uint8_t *u = o, *v = o + (size_t)cw * ch;
+					for (int y = 0; y < ch; y++)
+						for (int x = 0; x < cw; x++) {
+							u[y * cw + x] = puv[(size_t)y * dimg.pitches[1] + 2 * x];
+							v[y * cw + x] = puv[(size_t)y * dimg.pitches[1] + 2 * x + 1];
+						}
+				} else {
+					/* P010 (the value in the top 10 bits) to planes of 16-bit little-endian samples (the value in the low bits) */
+#define P010(p, i) ((unsigned)((p)[2 * (i)] | (p)[2 * (i) + 1] << 8) >> 6)
+#define PUT16(d, i, v) ((d)[2 * (i)] = (uint8_t)(v), (d)[2 * (i) + 1] = (uint8_t)((v) >> 8))
+					for (int y = 0; y < h; y++, o += 2 * w)
+						for (int x = 0; x < w; x++)
+							PUT16(o, x, P010(py + (size_t)y * dimg.pitches[0], x));
+					uint8_t *u = o, *v = o + 2 * (size_t)cw * ch;
+					for (int y = 0; y < ch; y++)
+						for (int x = 0; x < cw; x++) {
+							const uint8_t *row = puv + (size_t)y * dimg.pitches[1];
+							PUT16(u, y * cw + x, P010(row, 2 * x));
+							PUT16(v, y * cw + x, P010(row, 2 * x + 1));
+						}
+#undef P010
+#undef PUT16
+				}
 				struct md5 m;
 				md5_init(&m);
-				md5_put(&m, i420, (size_t)w * h + 2 * (size_t)cw * ch);
+				md5_put(&m, i420, ((size_t)w * h + 2 * (size_t)cw * ch) * bps);
 				md5_hex(&m, hex);
 				vt->vaUnmapBuffer(&c, dimg.buf);
 				if (exp && (est != VA_STATUS_SUCCESS || exp_frame(vt, &c, surf[out], i420, w, h, note, sizeof note)))

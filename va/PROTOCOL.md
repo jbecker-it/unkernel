@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 <!-- Copyright (C) 2026 Pooya Parsa <pooya@pi0.io> -->
-# kwva link protocol (version 5)
+# kwva link protocol (version 6)
 
 The guest's VA-API driver (`va/driver/kwva.c`, libva's `kw_drv_video.so`)
 and the host (`js/core/va.ts`, `VaHost`; encoding in `js/core/va-enc.ts`) talk over one byte stream
@@ -21,7 +21,7 @@ flight: the driver's reader thread matches replies by `r`.
 
 | op | fields | binary | reply |
 | --- | --- | --- | --- |
-| `hello` | `version` | | `version`, `vendor` (text), `profiles` (VA profiles by name, of `vp9.0`, `h264.cb`, `h264.main`, `h264.high`, `av1.0`, `hevc.main`: what `VideoDecoder.isConfigSupported` accepts and has not failed since), `maxWidth`, `maxHeight`, `export` (true: the host can fill exported surfaces, below), `put` (true: it takes the guest's pixels of an exported surface, below), `encode` (`{profile: [modes]}`: the profiles `VideoEncoder.isConfigSupported` encodes and their rate control modes, of `cqp` (only where bitrateMode "quantizer" works), `cbr`, `vbr`; `{}` without a VideoEncoder), `camera` (true: the host keeps the guest camera's frames for `enc`'s `src.camera`); or `err` (also for another version) |
+| `hello` | `version` | | `version`, `vendor` (text), `profiles` (VA profiles by name, of `vp9.0`, `vp9.2`, `h264.cb`, `h264.main`, `h264.high`, `av1.0`, `hevc.main`, `hevc.main10`: what `VideoDecoder.isConfigSupported` accepts and has not failed since; also `av1.0.10`, no profile of its own: `av1.0` contexts take 10-bit streams, so the driver offers P010 surfaces for VAProfileAV1Profile0), `maxWidth`, `maxHeight`, `export` (true: the host can fill exported surfaces, below), `put` (true: it takes the guest's pixels of an exported surface, below), `encode` (`{profile: [modes]}`: the profiles `VideoEncoder.isConfigSupported` encodes and their rate control modes, of `cqp` (only where bitrateMode "quantizer" works), `cbr`, `vbr`; `{}` without a VideoEncoder), `camera` (true: the host keeps the guest camera's frames for `enc`'s `src.camera`); or `err` (also for another version) |
 | `ctx` | `id`, `profile`, `width`, `height`, `entry`? (`"enc"`: an encode context), `rc`? (its rate control: `cqp`, `cbr`, `vbr`) | | `{}`, or `err` (no decoder or encoder for it) |
 | `ctx_free` | `id` | | none (its pictures still complete) |
 | `dec` | `ctx`, `surface`, `pic`, `profile`, `refs`, `bufs`, `display`? | the buffers' bytes, one after another | none (a notice later) |
@@ -97,13 +97,20 @@ flight: the driver's reader thread matches replies by `r`.
 - `wait`: the driver's vaSyncSurface is blocked on the picture (sent once
   per picture). Only then does the host's hold timer run (Decoding).
 - `get`: the picture's pixels, sent once (the driver keeps them). Waits
-  until the picture is done. Reply: `pic`, `format` (`"NV12"`; room for
-  `"P010"`), `width`, `height`, `pitches` and `offsets` (per plane) and the
+  until the picture is done. Reply: `pic`, `format` (`"NV12"`, or `"P010"`
+  for a 10-bit picture: 16-bit little-endian samples, the value in the top
+  10 bits), `width`, `height`, `pitches` and `offsets` (per plane) and the
   pixels; with `failed` (why) when the picture failed, the pixels then being
   its context's last good picture, or grey. The layout both sides use: pitch
-  `(width + 63) & ~63` for both planes, UV at `pitch * height`, `(height + 1)
-  / 2` UV rows (a later dmabuf export can share it). A picture of another
-  size is placed top left in its surface, the rest black.
+  in bytes `(width * bytes_per_sample + 63) & ~63` for both planes, UV at
+  `pitch * height`, `(height + 1) / 2` UV rows (a later dmabuf export can
+  share it). A picture of another size is placed top left in its surface,
+  the rest black. The format follows the decoder's frame, not the surface:
+  the driver widens an NV12 picture into a P010 surface (a stand-in, or a
+  decoder that gives 8-bit frames of a 10-bit stream) and rounds a P010
+  one into an NV12 surface. P010 surfaces are not exported (`export` is
+  NV12 and BGRX only): apps read them back or convert them (`vpp` takes a
+  10-bit input, rounded to 8 bits).
 - `export` (vaExportSurfaceHandle, zero-copy output): `res` are two
   virtio-gpu resources the driver made on the render node for the surface
   (`width` x `height`): Y as an R8 texture of that size, CbCr as an R8G8

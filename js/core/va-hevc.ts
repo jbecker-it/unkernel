@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Guest VA-API's HEVC (the CodecAdapter of js/core/va.ts for the VA profile
-// "hevc.main": Main, 8-bit 4:2:0; .agents/va.md, HEVC). The WebCodecs leg
+// "hevc.main": Main, 8-bit 4:2:0, and "hevc.main10": Main 10, 8- or
+// 10-bit 4:2:0; .agents/va.md, HEVC). The WebCodecs leg
 // is unverified: no decoder here takes HEVC; the access units are checked
 // by decoding them natively (test/va/relay.mjs --dump).
 //
@@ -28,7 +29,8 @@
 // - scaling lists: VA's are the effective ones (raster order): all written
 //   into the PPS when enabled (they may change from picture to picture; an
 //   SPS may not).
-// - profile and level (Main; the smallest level for the picture size), no
+// - profile and level (Main, or Main 10 for a 10-bit stream; the smallest
+//   level for the picture size), no
 //   conformance window (the guest's surfaces hold the coded picture; its app
 //   crops), 7 temporal sub-layers declared (VA does not say how many; one
 //   ordering info for all), no VUI; sps_max_num_reorder_pics is the stream's own reorder depth seen
@@ -254,11 +256,11 @@ export function hevcLevel(w: number, h: number): number {
 /** Temporal sub-layers declared: all 7 (nothing in the decoding process depends on how many; the ordering info applies to all). */
 const SUB_LAYERS = 7;
 
-function profileTierLevel(w: BitWriter, level: number): void {
+function profileTierLevel(w: BitWriter, level: number, main10: boolean): void {
 	w.u(2, 0); // general_profile_space
 	w.u(1, 0); // general_tier_flag
-	w.u(5, 1); // general_profile_idc: Main
-	w.u(32, 0x60000000); // general_profile_compatibility_flag[1] and [2]
+	w.u(5, main10 ? 2 : 1); // general_profile_idc: Main 10 or Main
+	w.u(32, main10 ? 0x20000000 : 0x60000000); // general_profile_compatibility_flag[2], or [1] and [2]
 	w.u(1, 1); // general_progressive_source_flag
 	w.u(1, 0); // general_interlaced_source_flag
 	w.u(1, 0); // general_non_packed_constraint_flag
@@ -287,7 +289,7 @@ export function writeVps(s: HevcSeq): Uint8Array {
 	w.u(3, SUB_LAYERS - 1); // vps_max_sub_layers_minus1
 	w.u(1, 0); // vps_temporal_id_nesting_flag
 	w.u(16, 0xffff);
-	profileTierLevel(w, s.level);
+	profileTierLevel(w, s.level, s.pp.bitDepthLuma > 8);
 	w.u(1, 0); // vps_sub_layer_ordering_info_present_flag: one for all
 	w.ue(s.pp.maxDecPicBufferingMinus1);
 	w.ue(Math.min(s.reorder, s.pp.maxDecPicBufferingMinus1));
@@ -341,7 +343,7 @@ export function writeHevcSps(s: HevcSeq): Uint8Array {
 	w.u(4, 0); // sps_video_parameter_set_id
 	w.u(3, SUB_LAYERS - 1); // sps_max_sub_layers_minus1
 	w.u(1, 0); // sps_temporal_id_nesting_flag
-	profileTierLevel(w, s.level);
+	profileTierLevel(w, s.level, s.pp.bitDepthLuma > 8);
 	w.ue(0); // sps_seq_parameter_set_id
 	w.ue(pp.chromaFormatIdc);
 	if (pp.chromaFormatIdc === 3) w.u(1, pp.separateColourPlane ? 1 : 0);
@@ -651,9 +653,9 @@ function annexB(units: Uint8Array[]): Uint8Array {
 	return out;
 }
 
-/** hev1.1.6.L<level>.90: Main, in-band parameter sets */
-export function hevcCodecString(level: number): string {
-	return `hev1.1.6.L${level}.90`;
+/** hev1.1.6.L<level>.90: Main (hev1.2.4: Main 10), in-band parameter sets */
+export function hevcCodecString(level: number, main10 = false): string {
+	return main10 ? `hev1.2.4.L${level}.90` : `hev1.1.6.L${level}.90`;
 }
 
 export interface HevcAdapterState {
@@ -679,7 +681,9 @@ export function hevcAdapter(log?: (msg: string) => void, holdExtra = 0): CodecAd
 			if (!pb) throw new Error("no picture parameters");
 			const pp = parseVaHevcPicParams(pb.data);
 			if (pp.chromaFormatIdc !== 1) throw new Error(`chroma_format_idc ${pp.chromaFormatIdc} (only 4:2:0 is supported)`);
-			if (pp.bitDepthLuma !== 8 || pp.bitDepthChroma !== 8) throw new Error(`a bit depth of ${pp.bitDepthLuma}/${pp.bitDepthChroma} (only 8 is supported)`);
+			const main10 = pp.bitDepthLuma !== 8 || pp.bitDepthChroma !== 8;
+			if (!(pp.bitDepthLuma === 8 && pp.bitDepthChroma === 8) && !(pp.bitDepthLuma === 10 && pp.bitDepthChroma === 10))
+				throw new Error(`a bit depth of ${pp.bitDepthLuma}/${pp.bitDepthChroma} (only 8 and 10 are supported)`);
 			const iq = p.bufs.find((b) => b.type === VA_BUF.iqMatrix);
 			const scaling = pp.scalingList ? parseVaHevcIq(iq?.data ?? new Uint8Array(VA_HEVC_IQ_USED).fill(16)) : null;
 			const slices = vaHevcSlices(p);
@@ -712,7 +716,7 @@ export function hevcAdapter(log?: (msg: string) => void, holdExtra = 0): CodecAd
 				const seq: HevcSeq = { pp, level, reorder: Math.min(pp.maxDecPicBufferingMinus1, reorder + holdExtra), scaling };
 				return annexB([hevcNal(32, writeVps(seq)), hevcNal(33, writeHevcSps(seq)), ppsNal, ...nals]);
 			};
-			config = { codec: hevcCodecString(level) };
+			config = { codec: hevcCodecString(level, main10) };
 			const cfgKey = `${config.codec} ${pp.width}x${pp.height}`;
 			const reconfigure = key && lastKey !== "" && lastKey !== cfgKey;
 			if (key) lastKey = cfgKey;

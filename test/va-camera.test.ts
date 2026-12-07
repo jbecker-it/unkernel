@@ -290,7 +290,7 @@ test("worker mode: the frame mailbox carries each frame's id with it", () => {
 
 test("VaHost: camera frames named by id are encoded from the host's copy, bit for bit; the pixels where it has none; lying ids refused", async () => {
 	await withHost(async (g, host, store, enc) => {
-		const hello = await g.call({ op: "hello", version: 5 });
+		const hello = await g.call({ op: "hello", version: 6 });
 		assert.equal(hello.json.camera, true);
 		const W = 64, H = 48, f = nv12Format(W, H);
 		assert.equal((await g.call({ op: "ctx", id: 2, profile: "vp9.0", width: W, height: H, entry: "enc", rc: "cbr" })).json.err, undefined);
@@ -382,7 +382,7 @@ test("VaHost: the camera's own VideoFrame where it is exactly the frame and BT.6
 		lastFrame: () => last,
 	};
 	await withHost(async (g, host, store, enc) => {
-		await g.call({ op: "hello", version: 5 });
+		await g.call({ op: "hello", version: 6 });
 		await g.call({ op: "ctx", id: 3, profile: "vp9.0", width: W, height: H, entry: "enc", rc: "cbr" });
 		const cam = camera(store, source);
 		cam.start(W, H);
@@ -409,7 +409,7 @@ test("VaHost: the camera's own VideoFrame where it is exactly the frame and BT.6
 	});
 	// a restored machine has a new host and store: ids of before are unknown to it, so the driver sends pixels
 	await withHost(async (g) => {
-		await g.call({ op: "hello", version: 5 });
+		await g.call({ op: "hello", version: 6 });
 		await g.call({ op: "ctx", id: 3, profile: "vp9.0", width: W, height: H, entry: "enc", rc: "cbr" });
 		const x = await encCamera(g, 3, W, H, { camera: { id: "ab".repeat(16), width: W, height: H } });
 		assert.equal(x.reply.err, "not kept yet");
@@ -426,7 +426,7 @@ test("VaHost: without a store (no camera, or va.camera false) the hello says so,
 		const host = startVa(prepareVa(opts, true, () => {}), g.vsock, () => {}, undefined, store)!;
 		try {
 			g.connect();
-			assert.equal((await g.call({ op: "hello", version: 5 })).json.camera, false);
+			assert.equal((await g.call({ op: "hello", version: 6 })).json.camera, false);
 			await g.call({ op: "ctx", id: 2, profile: "vp9.0", width: 16, height: 16, entry: "enc", rc: "cbr" });
 			assert.equal((await encCamera(g, 2, 16, 16, { camera: { id: "ab".repeat(16), width: 16, height: 16 } })).reply.err, "not kept here");
 		} finally {

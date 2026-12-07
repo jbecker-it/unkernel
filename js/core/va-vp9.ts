@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// Guest VA-API's VP9 (the CodecAdapter of js/core/va.ts for the VA profile
-// "vp9.0"; .agents/va.md, VP9). VA's VP9 slice data is the whole frame (a
-// superframe too), so the chunk is the slice data as is; the host reads each
-// frame header itself (frame_marker, sync code, show_frame, refresh flags).
+// Guest VA-API's VP9 (the CodecAdapter of js/core/va.ts for the VA profiles
+// "vp9.0" and "vp9.2", the latter at 10 bits only; .agents/va.md, VP9).
+// VA's VP9 slice data is the whole frame (a superframe too), so the chunk is
+// the slice data as is; the host reads each frame header itself
+// (frame_marker, sync code, show_frame, refresh flags, the bit depth).
 
 import { type CodecAdapter, type CodecMode, concat, sliceRanges } from "./va-codec.ts";
 
@@ -16,6 +17,8 @@ export interface Vp9Frame {
 	show: boolean;
 	/** refresh_frame_flags (0xff for a key frame) */
 	refresh: number;
+	/** the bit depth a key or intra-only frame's colour config says (8 below profile 2; 10 or 12 from profile 2) */
+	bitDepth?: number;
 }
 
 /** The frames of a VP9 chunk: one, or a superframe's (its index at the end). Throws for a frame that is not VP9. */
@@ -69,6 +72,7 @@ function vp9Header(p: Uint8Array): Vp9Frame {
 	const errorRes = rb(1);
 	if (f.key) {
 		sync();
+		f.bitDepth = profile >= 2 ? (rb(1) ? 12 : 10) : 8;
 		f.refresh = 0xff;
 		return f;
 	}
@@ -76,8 +80,9 @@ function vp9Header(p: Uint8Array): Vp9Frame {
 	if (!errorRes) rb(2); // reset_frame_context
 	if (intraOnly) {
 		sync();
+		f.bitDepth = 8;
 		if (profile > 0) {
-			if (profile >= 2) rb(1);
+			if (profile >= 2) f.bitDepth = rb(1) ? 12 : 10;
 			const cs = rb(3);
 			if (cs !== 7) {
 				rb(1);
@@ -114,7 +119,7 @@ export function vp9Adapter(profile: number, conservative = false): CodecAdapter 
 	let mode: CodecMode = conservative ? "conservative" : "model";
 	let keyed = false;
 	return {
-		config: () => ({ codec: `vp09.0${profile}.51.08` }),
+		config: () => ({ codec: `vp09.0${profile}.51.${profile >= 2 ? "10" : "08"}` }),
 		mode: () => mode,
 		conservative() {
 			mode = "conservative";
@@ -125,6 +130,8 @@ export function vp9Adapter(profile: number, conservative = false): CodecAdapter 
 			const data = concat(sliceRanges(p));
 			if (!data.length) throw new Error("no slice data");
 			const frames = vp9Frames(data);
+			const deep = frames.find((f) => f.bitDepth !== undefined && f.bitDepth > 10);
+			if (deep) throw new Error(`a bit depth of ${deep.bitDepth} (only 8 and 10 are supported)`);
 			const key = frames[0]!.key;
 			keyed ||= key;
 			if (frames.some((f) => f.show)) return [{ data, key, output: true }];
